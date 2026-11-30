@@ -60,7 +60,8 @@ WORD_LINK_INDEX_JSON = BASE_DIR / "word_link_index.json"
 MONITORING_ACTIVITY_JSON = BASE_DIR / "monitoring_activity.json"
 MONITORING_RECENT_EVENTS_LIMIT = 120
 MONITORING_RECENT_EVENTS_PER_USER = 30
-# Legacy tier CSVs used by Rare B and the mobile API.
+# Legacy tier CSVs are still used by movies and the mobile API.
+RARE_WORD_PREVIEW_LIMIT = 15
 TIER_4_RARE_C_TRANSLATIONS_CSV = "tier_4_rare_c_translations.csv"
 TIER_4_RARE_B_TRANSLATIONS_CSV = "tier_4_rare_b_translations.csv"
 PHRASAL_VERBS_CSV = "phrasal_verbs.csv"
@@ -828,6 +829,7 @@ def keyboard_loaded(
     *,
     extra_phrasal_count: Optional[int] = None,
     extra_idiom_count: Optional[int] = None,
+    rare_all_callback: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     """After a title is loaded: word lists, phrasal, idioms, optional full-list rows, next series."""
     _ = context
@@ -845,6 +847,8 @@ def keyboard_loaded(
             InlineKeyboardButton("💬 Idioms", callback_data="idiomatic_expressions"),
         ],
     ]
+    if rare_all_callback:
+        rows.insert(0, [InlineKeyboardButton("Посмотреть все", callback_data=rare_all_callback)])
     if (
         extra_phrasal_count is not None
         and extra_phrasal_count > PHRASAL_VERBS_PREVIEW_LIMIT
@@ -2975,6 +2979,7 @@ def _format_rare_in_series_full_list(
     is_movie: bool = False,
     year: int = 0,
     band: str = "c",
+    count_label: Optional[str] = None,
     saved_keys: Optional[Collection[str]] = None,
     word_tokens: Optional[Dict[str, str]] = None,
     bot_username: str = "",
@@ -2986,7 +2991,7 @@ def _format_rare_in_series_full_list(
         title = f"🎬 *{_md1(series_name)}*" + (f" ({year})" if year else "")
     else:
         title = f"📺 *{_md1(series_name)}*{_tv_episode_suffix(series_name, season, episode)}"
-    header = f"📉 *{list_label}* — {title}\n\n📊 *{n} words*\n\n"
+    header = f"📉 *{list_label}* — {title}\n\n📊 *{count_label or f'{n} words'}*\n\n"
     if not pairs:
         return header + "_No words._"
     saved = set(saved_keys or [])
@@ -3425,12 +3430,13 @@ def _subtitle_path_for_loaded_title(
     return p if p.is_file() else None
 
 
-async def _send_rare_series_full_list(
+async def _send_legacy_rare_list(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     *,
     query=None,
     band: Literal["c", "b"],
+    show_all: bool,
 ) -> None:
     """Send full rare-in-series list (C1–C2 or B) from tier_4_rare_*_translations.csv."""
     from translate_tier_translations import (
@@ -3582,61 +3588,120 @@ async def _send_rare_series_full_list(
             return
 
     pairs = _attach_subtitle_examples(pairs, sp)
-    await _deliver_rare_cards(update, context, query, series_name, season, episode, is_movie, year, format_band, pairs)
+    await _deliver_rare_cards(update, context, query, series_name, season, episode, is_movie, year, format_band, pairs, show_all=show_all)
 
 
-async def send_rare_b_series_full_list(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    *,
-    query=None,
-) -> None:
-    """Send full rare-in-series (B-level) list from tier_4_rare_b_translations.csv."""
-    await _send_rare_series_full_list(update, context, query=query, band="b")
+def _rare_view_path(token: str) -> Path:
+    return TRANSLATIONS_BASE / ".catalog" / "rare_views" / f"{token}.json"
+
+
+def _store_rare_view(view: dict) -> str:
+    # Link to the exact cards in the language originally shown, including after a bot restart.
+    payload = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()
+    token = hashlib.sha256(payload).hexdigest()[:32]
+    path = _rare_view_path(token)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            temp.write_bytes(payload)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return f"rare_all_{view['band']}:{token}"
+
+
+def _rare_message_parts(text: str) -> List[str]:
+    """Keep cards together and reserve space for a saved-word icon on every card."""
+    parts = []
+    pending = ""
+    size = 0
+    for block in re.split(r"(?m)(?=^\d+\. )", text):
+        # Telegram counts UTF-16 units. Ignore the variable saved marker when sizing.
+        cost = len(block.replace(" 📚", "").encode("utf-16-le")) // 2 + 3
+        if size + cost > 4096 and pending:
+            parts.append(pending)
+            pending, size = "", 0
+        if cost > 4096:
+            parts.extend(_split_message_chunks(block, max_len=2000))
+        else:
+            pending += block
+            size += cost
+    if pending:
+        parts.append(pending)
+    return parts
+
+
+async def _send_rare_view(update, context, query, view: dict) -> None:
+    user_id = _safe_user_id(update, query=query)
+    saved = _get_user_dictionary(user_id).keys() if user_id is not None else ()
+    text = _render_word_view_text(view, saved, bot_username=_bot_username_from_context(context))
+    parts = _rare_message_parts(text)
+    keyboard = keyboard_loaded(context, rare_all_callback=view.get("all_callback"))
+    messages = []
+    for i, part in enumerate(parts):
+        sent = await _reply_bot_message(update, query=query, text=part,
+                                        reply_markup=keyboard if i == len(parts) - 1 else None)
+        if sent is not None and hasattr(sent, "chat_id") and hasattr(sent, "message_id"):
+            messages.append((int(sent.message_id), part))
+    if messages and len(messages) == len(parts):
+        _persist_word_list_anchor(context, chat_id=int(sent.chat_id), message_id=messages[-1][0], view=view)
+        context.user_data["word_list_anchor"]["rare_parts"] = messages
 
 
 async def _deliver_rare_cards(
     update: Update, context: ContextTypes.DEFAULT_TYPE, query, title: str, season: int, episode: int,
-    is_movie: bool, year: int, band: Literal["b", "c"], rows: List[Tuple[str, str, str]],
+    is_movie: bool, year: int, band: Literal["b", "c"], rows: List[Tuple[str, str, str]], *, show_all: bool,
 ) -> None:
     view = {
-        "kind": f"rare_{band}", "band": band, "series_name": title,
-        "season": season, "episode": episode, "is_movie": is_movie, "year": year, "rows": rows,
+        "kind": f"rare_{band}", "band": band, "series_name": title, "season": season, "episode": episode,
+        "is_movie": is_movie, "year": year, "rows": rows,
     }
-    user_id = _safe_user_id(update, query=query)
-    saved = _get_user_dictionary(user_id).keys() if user_id is not None else ()
-    text = _render_word_view_text(view, saved, bot_username=_bot_username_from_context(context))
-    chunks = _split_message_chunks(text)
-    keyboard = keyboard_loaded(context)
-    if len(chunks) > 1:
-        await _reply_bot_chunks(update, query=query, chunks=chunks, reply_markup=keyboard)
-        return
-    sent = await _reply_bot_message(update, query=query, text=chunks[0], reply_markup=keyboard)
-    if sent is not None and hasattr(sent, "chat_id") and hasattr(sent, "message_id"):
-        _persist_word_list_anchor(context, chat_id=int(sent.chat_id), message_id=int(sent.message_id), view=view)
+    if not show_all and len(rows) > RARE_WORD_PREVIEW_LIMIT:
+        callback = _store_rare_view(view)
+        count = (f"{RARE_WORD_PREVIEW_LIMIT} из {len(rows)}" if _get_user_translation_mode(context) == "russian"
+                 else f"{RARE_WORD_PREVIEW_LIMIT} of {len(rows)}")
+        view = {**view, "rows": rows[:RARE_WORD_PREVIEW_LIMIT], "all_callback": callback, "count_label": count}
+    await _send_rare_view(update, context, query, view)
 
 
-async def send_rare_c_series_full_list(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    *,
-    query=None,
+async def _open_rare_view(update, context, query, data: str) -> None:
+    match = re.fullmatch(r"rare_all_([bc]):([0-9a-f]{32})", data)
+    if match:
+        band, token = match.groups()
+        try:
+            payload = _rare_view_path(token).read_bytes()
+        except FileNotFoundError:
+            payload = b""
+        if hashlib.sha256(payload).hexdigest()[:32] == token:
+            view = json.loads(payload)
+            if view["band"] == band:
+                await _send_rare_view(update, context, query, view)
+                return
+    await _reply_bot_message(update, query=query,
+                             text="Эта подборка больше недоступна. Откройте нужную серию или фильм ещё раз.")
+
+
+async def _send_rare_word_list(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, band: Literal["b", "c"], query=None,
+    show_all: bool = False,
 ) -> None:
-    """Rate infrequent words in the dialogue actually loaded for this title."""
-    from rare_c_catalog import get_rare_c_cards
-
+    """Judge infrequent words in the loaded episode. Preserve legacy movie selection."""
+    import rare_c_catalog
+    label = f"Rare {band.upper()}"
     last_dir = context.user_data.get("last_translations_dir")
     if not last_dir:
         await _reply_bot_message(
-            update, query=query, text="No episode or movie loaded yet. Send a title first, then tap Rare C or use /full.",
+            update, query=query, text=f"No episode or movie loaded yet. Send a title first, then tap {label}.",
             reply_markup=keyboard_discovery(context),
         )
         return
 
     directory = Path(last_dir)
     title, season, episode, is_movie, year = _get_translations_header(directory, context)
-    if is_movie:
-        await _send_rare_series_full_list(update, context, query=query, band="c")
+    is_youtube = band == "b" and bool((_read_translation_info_json(directory) or {}).get("is_youtube"))
+    if is_movie or is_youtube:
+        await _send_legacy_rare_list(update, context, query=query, band=band, show_all=show_all)
         return
     source = _resolve_subtitle_for_word_catalog(directory, context)
     if source is None and not context.user_data.get("preview_catalog_request"):
@@ -3658,7 +3723,8 @@ async def send_rare_c_series_full_list(
 
     try:
         preparation = asyncio.create_task(asyncio.to_thread(
-            get_rare_c_cards, source, TRANSLATIONS_BASE / ".catalog" / "rare_c",
+            rare_c_catalog.get_rare_b_cards if band == "b" else rare_c_catalog.get_rare_c_cards,
+            source, TRANSLATIONS_BASE / ".catalog" / f"rare_{band}",
             BASE_DIR / "Frequency list" / "English" / "complete english vocabulary.xlsx", mode,
         ))
         done, _ = await asyncio.wait({preparation}, timeout=1.0)
@@ -3668,18 +3734,19 @@ async def send_rare_c_series_full_list(
             await _reply_bot_message(update, query=query, text=message)
         rows = await asyncio.wait_for(preparation, timeout=600)
     except Exception as exc:
-        print(f"Rare C preparation failed ({type(exc).__name__})", flush=True)
-        message = ("Не удалось проверить слова. Нажмите Rare C ещё раз." if mode == "russian"
-                   else "Could not check the words. Tap Rare C to try again.")
+        print(f"{label} preparation failed ({type(exc).__name__})", flush=True)
+        message = (f"Не удалось проверить слова. Нажмите {label} ещё раз." if mode == "russian"
+                   else f"Could not check the words. Tap {label} to try again.")
         await _reply_bot_message(update, query=query, text=message, reply_markup=keyboard_loaded(context))
         return
 
     if not rows:
-        message = ("Среди редких слов в этих субтитрах не нашлось значений уровня C1–C2."
-                   if mode == "russian" else "No infrequent words had a C1–C2 meaning in this dialogue.")
+        levels = "B1–B2" if band == "b" else "C1–C2"
+        message = (f"Среди редких слов в этих субтитрах не нашлось значений уровня {levels}."
+                   if mode == "russian" else f"No infrequent words had a {levels} meaning in this dialogue.")
         await _reply_bot_message(update, query=query, text=message, reply_markup=keyboard_loaded(context))
         return
-    await _deliver_rare_cards(update, context, query, title, season, episode, is_movie, year, "c", rows)
+    await _deliver_rare_cards(update, context, query, title, season, episode, is_movie, year, band, rows, show_all=show_all)
 
 
 # Backwards compatibility for tests and /full
@@ -3693,7 +3760,7 @@ async def send_full_list(
         _monitoring_record_event(update, "command", "full")
     if not await _prepare_preview_word_list(update, context, "rare_c_series", query=query):
         return
-    await send_rare_c_series_full_list(update, context, query=query)
+    await _send_rare_word_list(update, context, band="c", query=query, show_all=True)
 
 
 async def send_b_level_words(
@@ -4504,7 +4571,7 @@ def _render_word_view_text(
     episode = int(view.get("episode", 0))
     is_movie = bool(view.get("is_movie", False))
     year = int(view.get("year", 0))
-    word_tokens = _register_word_link_tokens(rows, include_quote=(kind == "learner_preview" or (kind == "rare_c" and not is_movie)))
+    word_tokens = _register_word_link_tokens(rows, include_quote=(kind == "learner_preview" or (kind in {"rare_b", "rare_c"} and not is_movie)))
     if kind == "learner_preview":
         title = _movie_label(series_name, year) if is_movie else f"*{_md1(series_name)}*{_tv_episode_suffix(series_name, season, episode)}"
         heading = "Слова из частотного списка" if view.get("catalog_fallback") else "Перед просмотром"
@@ -4554,6 +4621,7 @@ def _render_word_view_text(
             is_movie=is_movie,
             year=year,
             band=view.get("band", "c"),
+            count_label=view.get("count_label"),
             saved_keys=saved_keys,
             word_tokens=word_tokens,
             bot_username=bot_username,
@@ -4584,23 +4652,23 @@ async def _refresh_word_list_anchor(
     text = _render_word_view_text(
         anchor["view"], saved_keys, bot_username=bot_username
     )
-    kb = keyboard_loaded(context)
-    try:
-        await context.bot.edit_message_text(
-            chat_id=int(anchor["chat_id"]),
-            message_id=int(anchor["message_id"]),
-            text=text,
-            parse_mode="Markdown",
-            reply_markup=kb,
-        )
-    except BadRequest:
-        await context.bot.edit_message_text(
-            chat_id=int(anchor["chat_id"]),
-            message_id=int(anchor["message_id"]),
-            text=text,
-            parse_mode=None,
-            reply_markup=kb,
-        )
+    kb = keyboard_loaded(context, rare_all_callback=anchor["view"].get("all_callback"))
+    previous = anchor.get("rare_parts")
+    parts = _rare_message_parts(text) if previous else [text]
+    messages = previous or [(anchor["message_id"], None)]
+    if len(parts) != len(messages):
+        return
+    for i, ((message_id, last_text), part) in enumerate(zip(messages, parts)):
+        if part == last_text:
+            continue
+        options = dict(chat_id=int(anchor["chat_id"]), message_id=int(message_id),
+                       text=part, reply_markup=kb if i == len(parts) - 1 else None)
+        try:
+            await context.bot.edit_message_text(**options, parse_mode="Markdown")
+        except BadRequest:
+            await context.bot.edit_message_text(**options, parse_mode=None)
+        if previous:
+            previous[i] = (message_id, part)
 
 
 async def _handle_dictionary_deep_link(
@@ -4727,7 +4795,7 @@ async def _prepare_preview_word_list(
     request = context.user_data.get("preview_catalog_request")
     if not request or action not in {"frequent_c_words", "b_level_words", "rare_c_series", "rare_b_series"}:
         return True
-    if action == "rare_c_series" and request["identity"]["media_type"] != "movie":
+    if action in {"rare_c_series", "rare_b_series"} and request["identity"]["media_type"] == "tv":
         return True
     from learner_catalog import prepare_word_catalog
 
@@ -4769,7 +4837,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     _monitoring_record_event(
         update,
         "callback",
-        data.split(":", 1)[0] if data.startswith("title_") else data,
+        data.split(":", 1)[0] if data.startswith(("title_", "rare_all_")) else data,
         query=query,
         details={"callback_data": _monitoring_trim(data, 160)},
     )
@@ -4784,9 +4852,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif data == "frequent_c_words":
             await send_frequent_c_words(wrapped, context, query=query)
         elif data == "rare_c_series":
-            await send_rare_c_series_full_list(wrapped, context, query=query)
+            await _send_rare_word_list(wrapped, context, band="c", query=query)
         elif data == "rare_b_series":
-            await send_rare_b_series_full_list(wrapped, context, query=query)
+            await _send_rare_word_list(wrapped, context, band="b", query=query)
+        elif data.startswith(("rare_all_b:", "rare_all_c:")):
+            await _open_rare_view(wrapped, context, query, data)
         elif data == "b_level_words":
             await send_b_level_words(wrapped, context, query=query)
         elif data == "phrasal_verbs":

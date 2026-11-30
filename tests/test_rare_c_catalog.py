@@ -41,7 +41,7 @@ def material(tmp_path, monkeypatch):
 
 def test_context_review_quotes_chosen_use_and_shares_both_modes(material, monkeypatch):
     calls = []
-    def judge(occurrences, cues, key):
+    def judge(occurrences, cues, key, band):
         calls.append(1)
         assert 1 not in cues
         choices = [(i, o.cue) for i, o in enumerate(occurrences) if o.surface == "dog"]
@@ -92,7 +92,7 @@ def test_missing_dictionary_and_unreadable_subtitles_do_not_become_empty_results
 
 def test_all_batches_include_long_cues_and_metadata_is_excluded(material, monkeypatch):
     seen = set()
-    def judge(occurrences, cues, key):
+    def judge(occurrences, cues, key, band):
         seen.update(o.surface for o in occurrences)
         return below(occurrences)
     monkeypatch.setattr(rare, "_judge", judge)
@@ -122,7 +122,7 @@ def test_zip_ignores_macos_metadata(material, monkeypatch):
         bundle.writestr("__MACOSX/._clip.srt", b"file metadata")
         bundle.write(path, "clip.srt")
     checked = []
-    monkeypatch.setattr(rare, "_judge", lambda occurrences, cues, key: checked.append(len(cues)) or below(occurrences))
+    monkeypatch.setattr(rare, "_judge", lambda occurrences, cues, key, band: checked.append(len(cues)) or below(occurrences))
     assert rare.get_rare_c_cards(archive, dest, dictionary, "russian") == []
     assert checked == [2]
 
@@ -234,3 +234,128 @@ def test_competing_dictionary_meanings_are_selected_blindly_and_mapped_to_their_
     monkeypatch.setattr(rare, "_request", lambda *args: {"0": 5, "1": -1})
     with pytest.raises(ValueError, match="index"):
         rare._resolve_competing_senses(cards, cues, entries, "test")
+
+
+def test_b_catalogue_selects_real_occurrences_and_ranks_reusable_cards(material, monkeypatch):
+    import json
+
+    source, cache, workbook = material
+    source.write_text("1\n00:00:01,000 --> 00:00:02,000\nMy jacket is green.\n\n"
+                      "2\n00:00:03,000 --> 00:00:04,000\nWe rented a van for moving.\n\n"
+                      "3\n00:00:05,000 --> 00:00:06,000\nThey are watching The Green Mile.\n\n"
+                      "4\n00:00:07,000 --> 00:00:08,000\nMy brother-in-law is a driver.\n")
+    senses = {"green": [("adjective", "COLOUR", "A1")], "rent": [("verb", "", "B1")],
+              "jacket": [("noun", "", "B1")], "brother-in-law": [("noun", "", "B2")]}
+    monkeypatch.setattr(rare, "load_vocabulary_senses", lambda _: senses)
+    requests = []
+    def request(key, name, schema, instructions, records):
+        requests.append(name)
+        if name == "rare_word_card_proofread":
+            return {str(row["id"]): "keep" for row in records}
+        assert name == "rare_words_by_sense" and "B1" in instructions
+        assert "law" not in {row["word"] for row in records}
+        choices = {"rented": ("verb", "B1", 3, "арендовать", "to pay to use something temporarily"),
+                   "jacket": ("noun", "B1", 1, "куртка", "a short coat"),
+                   "brother-in-law": ("noun", "B2", 2, "родственник по браку", "a male relative by marriage")}
+        cards = []
+        for row in records:
+            pos, level, priority, ru, en = choices.get(row["word"], ("", "outside_B", 0, "", ""))
+            if row["word"] in choices:
+                assert row["dictionary_entries"] and row["word"] in row["target_line"]
+            if row["word"] == "Green":
+                assert "watching The Green Mile" in row["target_line"]
+            cards.append(dict(id=row["id"], pos=pos, level=level, priority=priority, ru=ru, en=en))
+        return {"cards": cards}
+    monkeypatch.setattr(rare, "_request", request)
+    ru = rare.get_rare_b_cards(source, cache, workbook, "russian")
+    en = rare.get_rare_b_cards(source, cache, workbook, "english_dictionary")
+    assert [w for w, _, _ in ru] == ["rented", "brother-in-law", "jacket"]
+    assert [w for w, _, _ in en] == [w for w, _, _ in ru]
+    assert [q for _, _, q in en] == [q for _, _, q in ru]
+    assert en[0][1].startswith("to pay") and ru[0][1] == "арендовать"
+    assert requests.count("rare_words_by_sense") == 1
+    cache_file, = cache.glob("rare_b_v1_*.json")
+    assert [row["priority"] for row in json.loads(cache_file.read_text())] == [3, 2, 1]
+    monkeypatch.setattr(rare, "_review", lambda *args: [])
+    assert rare.get_rare_c_cards(source, cache, workbook, "russian") == []
+    assert list(cache.glob("rare_c_v7_*.json"))
+    assert rare.get_rare_b_cards(source, cache, workbook, "russian") == ru
+
+
+def test_intermediate_homograph_checks_both_sides_of_band(monkeypatch):
+    cues = {1: "The plain is flat.", 2: "They wore plain shirts.", 3: "A plain fact."}
+    cards = [dict(word="plain", pos="adjective", level="B2", cue=i) for i in cues]
+    senses = [("adjective", "SIMPLE", "A2"), ("adjective", "NO DECORATION", "B1"),
+              ("adjective", "EVIDENT", "C1")]
+    entries = {(i, "plain"): senses for i in cues}
+    def request(key, name, schema, instructions, records):
+        assert name == "rare_word_dictionary_sense"
+        assert all(r["meanings"] == ["SIMPLE", "NO DECORATION", "EVIDENT"] for r in records.values())
+        return {"0": 0, "1": 1, "2": 2}
+    monkeypatch.setattr(rare, "_request", request)
+    assert rare._resolve_competing_senses(cards, cues, entries, "key", "b") == [{**cards[1], "level": "B1"}]
+
+
+def ranked_candidates(count):
+    cards = []
+    for i in range(count):
+        word = "item" + chr(ord("a") + i // 26) + chr(ord("a") + i % 26)
+        cards.append(dict(word=word, cue=i + 1, quote=f"We can try {word}.", pos="noun", level="B1",
+                          en="a meaning", ru="значение", priority=2))
+    return cards
+
+
+def test_b_shortlist_is_shared_and_reserves_replace_words_that_later_appear_in_c(material, monkeypatch):
+    import json
+
+    source, common, workbook = material
+    source_dir, c_dir = common / "rare_b", common / "rare_c"
+    cards = ranked_candidates(35)
+    monkeypatch.setattr(rare, "_review", lambda raw, senses, band: cards if band == "b" else pytest.fail("C rebuild"))
+    ids = list(range(34, 4, -1))
+    def choose(key, name, schema, instructions, records):
+        assert name == "rare_b_episode_shortlist"
+        assert {r["id"] for r in records} == set(range(35))
+        return {"ids": ids}
+    monkeypatch.setattr(rare, "_request", choose)
+    full = rare.get_rare_b_cards(source, source_dir, workbook, "russian")
+    assert [w for w, _, _ in full[:15]] == [cards[i]["word"] for i in ids[:15]]
+    assert len({w for w, _, _ in full}) == 35
+    monkeypatch.setattr(rare, "_request", lambda *_: pytest.fail("uncached second rank"))
+    monkeypatch.setattr(rare, "_review", lambda *_: pytest.fail("warm catalogue generation"))
+    b_file, = source_dir.glob("rare_b_v1_*.json")
+    c_path = c_dir / b_file.name.replace("rare_b_v1_", "rare_c_v7_")
+    c_dir.mkdir()
+    repeated = cards[34]["word"].upper()
+    c_rows = [{**cards[34], "word": repeated, "quote": repeated + " again.", "level": "C1"},
+              {**cards[33], "cue": 999, "level": "C2"}]
+    c_path.with_name(c_path.stem + "_other_dictionary.json").write_text(json.dumps(c_rows))
+    assert rare.get_rare_b_cards(source, source_dir, workbook, "russian") == full
+    c_path.write_text(json.dumps(c_rows))
+    en = rare.get_rare_b_cards(source, source_dir, workbook, "english_dictionary")
+    assert [w for w, _, _ in en] == [w for w, _, _ in full[1:]]
+    assert en[14][0] == cards[ids[15]]["word"] and all(gloss == "a meaning" for _, gloss, _ in en)
+    assert len(list((source_dir / "order").glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("response", [None, {"ids": []}, {"ids": [0] * 16},
+                                      {"ids": list(range(15))}, {"ids": list(range(1, 17))}])
+def test_failed_or_incomplete_shortlist_retries_without_losing_source_cards(tmp_path, monkeypatch, response):
+    cards = ranked_candidates(16)
+    monkeypatch.setattr(rare, "resolve_openai_api_key", lambda: "key")
+    replies = iter([response, {"ids": list(range(15, -1, -1))}, {"ids": list(range(16))}])
+    def choose(*_):
+        value = next(replies)
+        if value is None:
+            raise TimeoutError("temporary")
+        return value
+    monkeypatch.setattr(rare, "_request", choose)
+    assert rare._rank_b_cards([], tmp_path) == []
+    assert rare._rank_b_cards(cards[:15], tmp_path) == cards[:15]
+    assert rare._rank_b_cards(cards, tmp_path) == cards
+    assert not list(tmp_path.rglob("*.json"))
+    assert rare._rank_b_cards(cards, tmp_path) == cards[::-1]
+    assert rare._rank_b_cards(cards, tmp_path) == cards[::-1]
+    revised = [{**card, "ru": "новое значение"} for card in cards]
+    assert rare._rank_b_cards(revised, tmp_path) == revised
+    assert len(list(tmp_path.rglob("*.json"))) == 2

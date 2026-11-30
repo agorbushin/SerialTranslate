@@ -101,3 +101,102 @@ async def test_movie_full_and_button_keep_the_existing_tier(office, monkeypatch,
     assert prepare.call_count == (2 if preview else 0)
     assert "сувенир" in mock_update.message.reply_text.call_args.args[0]
     assert mock_context.user_data["word_list_anchor"]["view"]["is_movie"] is True
+
+
+def _all_button(markup):
+    if markup:
+        return next((button for row in markup.inline_keyboard for button in row
+                     if button.text == "Посмотреть все"), None)
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("band", ["b", "c"])
+@pytest.mark.parametrize("size", [15, 16, 45])
+async def test_rare_preview_limit_and_original_full_view(office, monkeypatch, mock_update, mock_context,
+                                                        mock_callback_query, band, size):
+    import learner_catalog
+    import rare_c_catalog
+
+    ctx = mock_context
+    ctx.user_data.update(translation_mode="russian", last_translations_dir=str(bot.TRANSLATIONS_BASE),
+                         preview_catalog_request={"subtitle_path": str(office),
+                                                  "identity": {"media_type": "tv", "series_name": "The Office",
+                                                               "season": 5, "episode": 5}})
+    quote = ("A word in context. " * 9).strip()
+    rows = [(f"word_{i:03d}", "перевод " * 18, quote) for i in range(1, size + 1)]
+    judge = Mock(return_value=rows)
+    monkeypatch.setattr(rare_c_catalog, f"get_rare_{band}_cards", judge)
+    monkeypatch.setattr(learner_catalog, "prepare_word_catalog", lambda *_: pytest.fail("legacy tier gate"))
+    mock_update.callback_query = mock_callback_query
+    mock_callback_query.data = f"rare_{band}_series"
+    await bot.button_callback(mock_update, ctx)
+    judge.assert_called_once_with(office, bot.TRANSLATIONS_BASE / ".catalog" / f"rare_{band}",
+                                  bot.BASE_DIR / "Frequency list" / "English" / "complete english vocabulary.xlsx",
+                                  "russian")
+    anchor = ctx.user_data["word_list_anchor"]
+    assert anchor["view"]["rows"] == rows[:15]
+    replies = mock_update.message.reply_text.call_args_list
+    assert len(replies) > 1 and all(len(c.args[0].encode("utf-16-le")) // 2 <= 4096 for c in replies)
+    assert all(c.kwargs["reply_markup"] is None for c in replies[:-1])
+    button = _all_button(replies[-1].kwargs["reply_markup"])
+    if size == 15:
+        assert button is None
+        return
+    assert button.callback_data.startswith(f"rare_all_{band}:") and len(button.callback_data.encode()) <= 64
+    assert f"15 из {size}" in replies[0].args[0]
+    # Saving a word on a multi-message preview must preserve the full-list action.
+    await bot._refresh_word_list_anchor(ctx, saved_keys={bot._dict_entry_key(*rows[14][:2])})
+    edit = ctx.bot.edit_message_text.call_args
+    assert "📚" in edit.kwargs["text"] and _all_button(edit.kwargs["reply_markup"]) == button
+
+    # A restart, changed mode, and another opened title cannot redirect or retranslate this old button.
+    ctx.user_data.clear()
+    ctx.user_data.update(translation_mode="english_dictionary", last_series_name="Other")
+    mock_callback_query.data = button.callback_data
+    mock_update.message.reply_text.reset_mock()
+    await bot.button_callback(mock_update, ctx)
+    view = ctx.user_data["word_list_anchor"]["view"]
+    assert view["series_name"] == "The Office" and view["band"] == band
+    assert list(map(tuple, view["rows"])) == rows
+    replies = mock_update.message.reply_text.call_args_list
+    assert all(len(c.args[0].encode("utf-16-le")) // 2 <= 4096 for c in replies)
+    assert not any(_all_button(c.kwargs["reply_markup"]) for c in replies)
+    assert judge.call_count == 1
+    index = json.loads(bot.WORD_LINK_INDEX_JSON.read_text())
+    assert any(v["word"] == rows[-1][0] and v["example"] == quote.strip() for v in index.values())
+
+
+@pytest.mark.asyncio
+async def test_expired_or_wrong_band_button_does_not_open_current_context(office, mock_update, mock_context,
+                                                                         mock_callback_query):
+    view = {"band": "b", "kind": "rare_b", "rows": [["unpack", "распаковать", "I need to unpack."]]}
+    callback = bot._store_rare_view(view)
+    mock_update.callback_query = mock_callback_query
+    for data in [callback.replace("rare_all_b", "rare_all_c"), "rare_all_b:" + "0" * 32, "rare_all_b:../../file"]:
+        mock_callback_query.data = data
+        await bot.button_callback(mock_update, mock_context)
+        assert "больше недоступна" in mock_update.message.reply_text.call_args.args[0]
+        assert "word_list_anchor" not in mock_context.user_data
+
+
+@pytest.mark.asyncio
+async def test_movie_rare_b_preview_uses_legacy_words(office, monkeypatch, mock_update, mock_context,
+                                                    mock_callback_query):
+    import rare_c_catalog
+    directory = bot.TRANSLATIONS_BASE / "Movies" / "Example (2004)"
+    directory.mkdir(parents=True)
+    (directory / "translation_info.json").write_text(json.dumps({"series": "Example", "is_movie": True, "year": 2004}))
+    words = [f"term{i}" for i in range(18)]
+    (directory / bot.TIER_4_RARE_B_TRANSLATIONS_CSV).write_text(
+        "word,translation_ru\n" + "".join(f"{w},значение\n" for w in words))
+    mock_context.user_data["last_translations_dir"] = str(directory)
+    monkeypatch.setattr(rare_c_catalog, "get_rare_b_cards", lambda *_: pytest.fail("movie entered the episode selector"))
+    mock_update.callback_query = mock_callback_query
+    mock_callback_query.data = "rare_b_series"
+    await bot.button_callback(mock_update, mock_context)
+    view = mock_context.user_data["word_list_anchor"]["view"]
+    assert view["is_movie"] and [r[0] for r in view["rows"]] == words[:15]
+    mock_callback_query.data = view["all_callback"]
+    await bot.button_callback(mock_update, mock_context)
+    assert [r[0] for r in mock_context.user_data["word_list_anchor"]["view"]["rows"]] == words
