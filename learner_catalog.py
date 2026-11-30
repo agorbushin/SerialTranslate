@@ -12,6 +12,7 @@ from subtitle_analyzer import PIPELINE_FINGERPRINT_VERSION, run_pipeline
 from translate_tier_translations import (
     TIER_1_CSV,
     TIER_4_RARE_B_CSV,
+    TIER_4_RARE_C_CSV,
     TIER_B1_CSV,
     TIER_B2_CSV,
     load_tier_words,
@@ -26,6 +27,7 @@ TIER_FILES = {
         ("b1", TIER_B1_CSV, "tier_b1_translations.csv"),
         ("b2", TIER_B2_CSV, "tier_b2_translations.csv"),
     ),
+    "rare_c_series": (("tier_4c", TIER_4_RARE_C_CSV, "tier_4_rare_c_translations.csv"),),
     "rare_b_series": (("tier_4b", TIER_4_RARE_B_CSV, "tier_4_rare_b_translations.csv"),),
 }
 

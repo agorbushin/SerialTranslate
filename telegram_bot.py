@@ -3425,18 +3425,51 @@ def _subtitle_path_for_loaded_title(
     return p if p.is_file() else None
 
 
-async def send_rare_b_series_full_list(
+async def _send_rare_series_full_list(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     *,
     query=None,
+    band: Literal["c", "b"],
 ) -> None:
-    """Send the rare-in-series B-level list from its translated tier CSV."""
-    from translate_tier_translations import TIER_4_RARE_B_CSV, TIER_ID_TIER_4B, load_tier_words
+    """Send full rare-in-series list (C1–C2 or B) from tier_4_rare_*_translations.csv."""
+    from translate_tier_translations import (
+        TIER_4_RARE_B_CSV,
+        TIER_4_RARE_C_CSV,
+        TIER_ID_TIER_4B,
+        TIER_ID_TIER_4C,
+        load_tier_words,
+    )
+
+    if band == "c":
+        translations_csv = TIER_4_RARE_C_TRANSLATIONS_CSV
+        tier_words_csv = TIER_4_RARE_C_CSV
+        tier_id = TIER_ID_TIER_4C
+        not_loaded_hint = "Send a title first, then use /full or tap **Rare C**."
+        missing_episode_hint = "Send the episode title again, then tap **Rare C**."
+        empty_tier_msg = (
+            "_No rare-in-series (C1–C2) words in this episode’s tier list._ "
+            "Re-run analysis if you expect `tier_4_rare_c_words.csv` to be non-empty."
+        )
+        progress = "⏳ Translating rare-in-series (C1–C2) list…"
+        timeout_band = "(C)"
+        retry_button = "**Rare C**"
+        format_band: Literal["c", "b"] = "c"
+    else:
+        translations_csv = TIER_4_RARE_B_TRANSLATIONS_CSV
+        tier_words_csv = TIER_4_RARE_B_CSV
+        tier_id = TIER_ID_TIER_4B
+        not_loaded_hint = "Send a title first, then tap **Rare B**."
+        missing_episode_hint = "Send the episode title again, then tap **Rare B**."
+        empty_tier_msg = "_No rare-in-series (B) words in this episode’s tier list._"
+        progress = "⏳ Translating rare-in-series (B) list…"
+        timeout_band = "(B)"
+        retry_button = "**Rare B**"
+        format_band = "b"
 
     last_dir = context.user_data.get("last_translations_dir")
     if not last_dir:
-        msg = "❌ No episode or movie loaded yet.\n\nSend a title first, then tap **Rare B**."
+        msg = f"❌ No episode or movie loaded yet.\n\n{not_loaded_hint}"
         kb = keyboard_discovery(context)
         await _reply_bot_message(update, query=query, text=msg, reply_markup=kb)
         return
@@ -3452,7 +3485,7 @@ async def send_rare_b_series_full_list(
         translations_dir, context
     )
     episode_dir = _resolve_episode_dir(translations_dir, context)
-    pairs = _load_translation_pairs_csv(translations_dir / TIER_4_RARE_B_TRANSLATIONS_CSV)
+    pairs = _load_translation_pairs_csv(translations_dir / translations_csv)
     sp = _subtitle_path_for_loaded_title(
         series_name,
         season,
@@ -3474,7 +3507,7 @@ async def send_rare_b_series_full_list(
             msg = (
                 f"{header}\n\n📁 `{_rel_path(last_dir)}/`\n\n"
                 "_Could not locate the tier list folder to translate rare words._ "
-                "Send the episode title again, then tap **Rare B**."
+                f"{missing_episode_hint}"
             )
             await _reply_bot_message(
                 update, query=query, text=msg, reply_markup=kb_loaded
@@ -3482,15 +3515,15 @@ async def send_rare_b_series_full_list(
             return
 
         episode_dir = episode_dir.resolve()
-        if not load_tier_words(episode_dir, TIER_4_RARE_B_CSV):
-            msg = f"{header}\n\n📁 `{_rel_path(last_dir)}/`\n\n_No rare-in-series (B) words in this episode’s tier list._"
+        if not load_tier_words(episode_dir, tier_words_csv):
+            msg = f"{header}\n\n📁 `{_rel_path(last_dir)}/`\n\n{empty_tier_msg}"
             await _reply_bot_message(
                 update, query=query, text=msg, reply_markup=kb_loaded
             )
             return
 
         await _reply_bot_message(
-            update, query=query, text="⏳ Translating rare-in-series (B-level) list…", reply_markup=kb_loaded
+            update, query=query, text=progress, reply_markup=kb_loaded
         )
 
         sp = _subtitle_path_for_loaded_title(
@@ -3504,15 +3537,16 @@ async def send_rare_b_series_full_list(
         )
         loop = asyncio.get_running_loop()
         timeout = 600.0
+        tid = tier_id
         ed = episode_dir
         try:
             ok, _out_dir, trans_err, _metrics = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
-                    lambda ed=ed, p=sp: _do_translate(
+                    lambda ed=ed, p=sp, t=tid: _do_translate(
                         ed,
                         p,
-                        tier_ids=frozenset({TIER_ID_TIER_4B}),
+                        tier_ids=frozenset({t}),
                         translation_mode=_get_user_translation_mode(context),
                     ),
                 ),
@@ -3520,8 +3554,8 @@ async def send_rare_b_series_full_list(
             )
         except asyncio.TimeoutError:
             msg = (
-                f"{header}\n\n❌ **Timed out** translating the rare-in-series (B) list.\n\n"
-                f"Try **Rare B** again."
+                f"{header}\n\n❌ **Timed out** translating the rare-in-series {timeout_band} list.\n\n"
+                f"Try {retry_button} again."
             )
             await _reply_bot_message(
                 update, query=query, text=msg, reply_markup=kb_loaded
@@ -3536,7 +3570,7 @@ async def send_rare_b_series_full_list(
             )
             return
 
-        pairs = _load_translation_pairs_csv(translations_dir / TIER_4_RARE_B_TRANSLATIONS_CSV)
+        pairs = _load_translation_pairs_csv(translations_dir / translations_csv)
         if not pairs:
             msg = (
                 f"{header}\n\n📁 `{_rel_path(last_dir)}/`\n\n"
@@ -3548,7 +3582,17 @@ async def send_rare_b_series_full_list(
             return
 
     pairs = _attach_subtitle_examples(pairs, sp)
-    await _deliver_rare_cards(update, context, query, series_name, season, episode, is_movie, year, "b", pairs)
+    await _deliver_rare_cards(update, context, query, series_name, season, episode, is_movie, year, format_band, pairs)
+
+
+async def send_rare_b_series_full_list(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    query=None,
+) -> None:
+    """Send full rare-in-series (B-level) list from tier_4_rare_b_translations.csv."""
+    await _send_rare_series_full_list(update, context, query=query, band="b")
 
 
 async def _deliver_rare_cards(
@@ -3591,6 +3635,9 @@ async def send_rare_c_series_full_list(
 
     directory = Path(last_dir)
     title, season, episode, is_movie, year = _get_translations_header(directory, context)
+    if is_movie:
+        await _send_rare_series_full_list(update, context, query=query, band="c")
+        return
     source = _resolve_subtitle_for_word_catalog(directory, context)
     if source is None and not context.user_data.get("preview_catalog_request"):
         source = _subtitle_path_for_loaded_title(
@@ -3644,6 +3691,8 @@ async def send_full_list(
 ) -> None:
     if query is None:
         _monitoring_record_event(update, "command", "full")
+    if not await _prepare_preview_word_list(update, context, "rare_c_series", query=query):
+        return
     await send_rare_c_series_full_list(update, context, query=query)
 
 
@@ -4455,7 +4504,7 @@ def _render_word_view_text(
     episode = int(view.get("episode", 0))
     is_movie = bool(view.get("is_movie", False))
     year = int(view.get("year", 0))
-    word_tokens = _register_word_link_tokens(rows, include_quote=kind in {"learner_preview", "rare_c"})
+    word_tokens = _register_word_link_tokens(rows, include_quote=(kind == "learner_preview" or (kind == "rare_c" and not is_movie)))
     if kind == "learner_preview":
         title = _movie_label(series_name, year) if is_movie else f"*{_md1(series_name)}*{_tv_episode_suffix(series_name, season, episode)}"
         heading = "Слова из частотного списка" if view.get("catalog_fallback") else "Перед просмотром"
@@ -4676,7 +4725,9 @@ async def _prepare_preview_word_list(
 ) -> bool:
     """Prepare a legacy word tier lazily after a Russian preview."""
     request = context.user_data.get("preview_catalog_request")
-    if not request or action not in {"frequent_c_words", "b_level_words", "rare_b_series"}:
+    if not request or action not in {"frequent_c_words", "b_level_words", "rare_c_series", "rare_b_series"}:
+        return True
+    if action == "rare_c_series" and request["identity"]["media_type"] != "movie":
         return True
     from learner_catalog import prepare_word_catalog
 

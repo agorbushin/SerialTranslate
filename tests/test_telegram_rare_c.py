@@ -75,3 +75,29 @@ async def test_empty_and_provider_failure_have_distinct_messages(office, monkeyp
     await bot.send_full_list(mock_update, mock_context)
     assert "не нашлось значений" in mock_update.message.reply_text.call_args.args[0]
     assert judge.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [False, True])
+async def test_movie_full_and_button_keep_the_existing_tier(office, monkeypatch, mock_update, mock_context,
+                                                            mock_callback_query, preview):
+    import learner_catalog
+    import rare_c_catalog
+
+    directory = bot.TRANSLATIONS_BASE / "Movies" / "Example (2004)"
+    directory.mkdir(parents=True)
+    (directory / "translation_info.json").write_text(json.dumps({"series": "Example", "is_movie": True, "year": 2004}))
+    (directory / bot.TIER_4_RARE_C_TRANSLATIONS_CSV).write_text("word,translation_ru\nkeepsake,сувенир\n")
+    mock_context.user_data["last_translations_dir"] = str(directory)
+    if preview:
+        mock_context.user_data["preview_catalog_request"] = {
+            "identity": {"media_type": "movie", "movie_name": "Example", "year": 2004}, "subtitle_path": str(office)}
+    prepare = Mock(return_value=(directory, directory, True))
+    monkeypatch.setattr(learner_catalog, "prepare_word_catalog", prepare)
+    monkeypatch.setattr(rare_c_catalog, "get_rare_c_cards", lambda *_: pytest.fail("movie entered the episode selector"))
+    mock_update.callback_query = mock_callback_query
+    await bot.button_callback(mock_update, mock_context)
+    await bot.send_full_list(mock_update, mock_context)
+    assert prepare.call_count == (2 if preview else 0)
+    assert "сувенир" in mock_update.message.reply_text.call_args.args[0]
+    assert mock_context.user_data["word_list_anchor"]["view"]["is_movie"] is True
