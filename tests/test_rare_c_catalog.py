@@ -212,3 +212,25 @@ def test_invalid_repairs_fail_without_replacing_the_card(reply, monkeypatch):
     monkeypatch.setattr(rare, "_request", lambda *a: reply)
     with pytest.raises(ValueError, match="proofreader"):
         rare._audit_batch([card], {1: "A term."}, {(1, "term"): []}, "test")
+
+
+def test_competing_dictionary_meanings_are_selected_blindly_and_mapped_to_their_own_bands(monkeypatch):
+    cues = {1: "A bright room.", 2: "They have a bright future.", 3: "They will confer."}
+    senses = [("adjective", "LIGHT", "A2"), ("adjective", "PROMISING", "C1"), ("noun", "", "C2")]
+    cards = [dict(word="bright", pos="adjective", cue=n, level="C2", en="previous gloss") for n in (1, 2)]
+    cards.append(dict(word="confer", pos="verb", cue=3, level="C1"))
+    entries = {(1, "bright"): senses, (2, "bright"): senses, (3, "confer"): [("verb", "", "C1")]}
+    def select(key, name, schema, instructions, records):
+        assert list(records) == ["0", "1"] and name == "rare_word_dictionary_sense"
+        assert all(r["meanings"] == ["LIGHT", "PROMISING"] for r in records.values())
+        assert "A2" not in str(records) and "previous gloss" not in str(records)
+        assert records["1"]["line"] == cues[2]
+        return {"0": 0, "1": 1}
+    monkeypatch.setattr(rare, "_request", select)
+    assert rare._resolve_competing_senses(cards, cues, entries, "test") == [
+        {**cards[1], "level": "C1"}, cards[2]]
+    monkeypatch.setattr(rare, "_request", lambda *args: {"0": -2, "1": -1})
+    assert rare._resolve_competing_senses(cards, cues, entries, "test") == cards[1:]
+    monkeypatch.setattr(rare, "_request", lambda *args: {"0": 5, "1": -1})
+    with pytest.raises(ValueError, match="index"):
+        rare._resolve_competing_senses(cards, cues, entries, "test")
