@@ -162,13 +162,14 @@ def _save_word_link_index(data: Dict[str, Dict[str, str]]) -> None:
     )
 
 
-def _register_word_link_tokens(rows: List[Tuple[str, str, str]]) -> Dict[str, str]:
+def _register_word_link_tokens(rows: List[Tuple[str, str, str]], *, include_quote: bool = False) -> Dict[str, str]:
     """Map dict entry key → short token for t.me deep links."""
     index = _load_word_link_index()
     mapping: Dict[str, str] = {}
     for word, translation, example in rows:
         key = _dict_entry_key(word, translation)
-        token = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+        payload = json.dumps([key, example or ""], ensure_ascii=False) if include_quote else key
+        token = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
         mapping[key] = token
         index[token] = {
             "word": word,
@@ -871,6 +872,14 @@ def keyboard_loaded(
     return InlineKeyboardMarkup(rows)
 
 
+def _use_telegram_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Start Russian Telegram clients in RU mode; /settings always takes precedence."""
+    user = getattr(update, "effective_user", None)
+    language = getattr(user, "language_code", None)
+    if isinstance(language, str) and language.lower().split("-")[0] == "ru":
+        context.user_data.setdefault(USER_TRANSLATION_MODE_KEY, "russian")
+
+
 def _get_user_translation_mode(context: ContextTypes.DEFAULT_TYPE) -> TranslationMode:
     raw = context.user_data.get(USER_TRANSLATION_MODE_KEY)
     if raw is None:
@@ -925,6 +934,7 @@ def _settings_text(mode: TranslationMode) -> str:
 async def settings(
     update: Update, context: ContextTypes.DEFAULT_TYPE, *, query=None
 ) -> None:
+    _use_telegram_language(update, context)
     mode = _get_user_translation_mode(context)
     await _reply_bot_message(
         update,
@@ -1168,6 +1178,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = context.args if isinstance(getattr(context, "args", None), list) else []
     if args and str(args[0]).startswith("dw_"):
         await _handle_dictionary_deep_link(update, context, str(args[0])[3:])
+        return
+    _use_telegram_language(update, context)
+    if _get_user_translation_mode(context) == "russian":
+        await update.message.reply_text(
+            "Перед просмотром я подберу слова и выражения из реплик, дам их смысл по-русски "
+            "и покажу, как они звучат в сцене. Понравившиеся выражения можно сохранить.\n\n"
+            "Введите сериал и серию, например Friends S1E1, или фильм с годом выхода. "
+            "Язык перевода можно изменить в /settings.",
+            reply_markup=keyboard_discovery(context),
+        )
         return
     build = BOT_BUILD_DATETIME or "unknown"
     await update.message.reply_text(
@@ -1544,6 +1564,95 @@ async def _send_title_confirmation(
     )
 
 
+async def _send_episode_preview(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    identity: Dict[str, Any],
+    subtitle_path: Optional[Path],
+    existing_translations: Optional[Path],
+    latency: Dict[str, Any],
+) -> None:
+    """Deliver the Russian first screen directly from the requested subtitle."""
+    from download_subtitles import get_translations_episode_dir, get_translations_movie_dir
+    from learner_preview import get_learner_preview
+
+    is_movie = identity["media_type"] == "movie"
+    title = identity.get("movie_name" if is_movie else "series_name") or identity["canonical_title"]
+    season = int(identity.get("season") or 1) if not is_movie else 0
+    episode = int(identity.get("episode") or 1) if not is_movie else 0
+    year = int(identity.get("year") or 0)
+    if is_movie:
+        directory = get_translations_movie_dir(TRANSLATIONS_BASE, title, year)
+    else:
+        directory = get_translations_episode_dir(TRANSLATIONS_BASE, title, season, episode)
+
+    await _update_pipeline_status(update, context, "Подбираю слова и выражения из реплик…")
+    if subtitle_path is None:
+        started = time.perf_counter()
+        if is_movie:
+            download = asyncio.to_thread(_do_download_movie, title, year, imdb_id=identity.get("imdb_id"))
+        else:
+            download = asyncio.to_thread(_do_download, title, season, episode)
+        subtitle_path = await asyncio.wait_for(download, timeout=600)
+        latency["phase_timings_ms"]["download_subtitle"] = _ms_since(started)
+
+    latency["branch"] = "learner_preview"
+    rows = []
+    if subtitle_path:
+        started = time.perf_counter()
+        rows = await asyncio.to_thread(get_learner_preview, subtitle_path, directory)
+        latency["phase_timings_ms"]["learner_preview"] = _ms_since(started)
+
+    if not rows and existing_translations:
+        # Legacy CSVs can hold English definitions in a column named translation_ru.
+        b1, b2 = _load_b_level_pairs(existing_translations)
+        previous = b1 + b2 + _load_translations_list(existing_translations)
+        seen = set()
+        for word, gloss, quote in _attach_subtitle_examples(previous, subtitle_path):
+            if quote and _CYRILLIC_RE.search(gloss) and word.casefold() not in seen:
+                seen.add(word.casefold())
+                rows.append((word, gloss, quote))
+                if len(rows) == 8:
+                    break
+        if rows:
+            latency["branch"] = "learner_preview_cached_words"
+
+    _clear_pipeline_status(context)
+    context.user_data.pop("last_episode_dir", None)
+    context.user_data.pop("word_list_anchor", None)
+    context.user_data["last_translations_dir"] = str((existing_translations or directory).resolve())
+    context.user_data["last_series_name"] = title
+    if subtitle_path:
+        context.user_data["preview_catalog_request"] = {
+            "identity": identity, "subtitle_path": str(subtitle_path.resolve())
+        }
+    keyboard = keyboard_loaded(context) if subtitle_path or existing_translations else keyboard_discovery(context)
+    latency["shown_count"] = len(rows)
+    if not rows:
+        latency["status"] = "failed"
+        latency["error"] = "preview_unavailable" if subtitle_path else "subtitle_download_failed"
+        message = (
+            "Сейчас не удалось собрать подборку. Выберите другой список ниже или отправьте название ещё раз."
+            if subtitle_path or existing_translations else
+            "Не удалось получить субтитры. Проверьте название и номер серии и попробуйте ещё раз."
+        )
+        await _reply_bot_message(update, text=message, reply_markup=keyboard)
+        return
+
+    view = {
+        "kind": "learner_preview", "series_name": title, "season": season, "episode": episode,
+        "is_movie": is_movie, "year": year, "rows": rows,
+        "catalog_fallback": latency["branch"] == "learner_preview_cached_words",
+    }
+    uid = _safe_user_id(update)
+    saved = _get_user_dictionary(uid).keys() if uid is not None else ()
+    text = _render_word_view_text(view, saved, bot_username=_bot_username_from_context(context))
+    sent = await _reply_bot_message(update, text=text, reply_markup=keyboard)
+    if sent is not None and hasattr(sent, "message_id") and hasattr(sent, "chat_id"):
+        _persist_word_list_anchor(context, chat_id=int(sent.chat_id), message_id=int(sent.message_id), view=view)
+    latency["status"] = "success"
+
+
 async def _run_movie_pipeline(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1569,6 +1678,14 @@ async def _run_movie_pipeline(
             timeout=timeout,
         )
         latency["phase_timings_ms"]["find_existing"] = _ms_since(phase_started)
+
+        context.user_data.pop("preview_catalog_request", None)
+        _use_telegram_language(update, context)
+        if _get_user_translation_mode(context) == "russian":
+            await _send_episode_preview(
+                update, context, {**identity, "media_type": "movie"}, subtitle_path, translations_dir, latency
+            )
+            return
 
         if translations_dir is not None:
             latency["branch"] = "cache_hit_translations"
@@ -1852,6 +1969,14 @@ async def _run_series_pipeline(
             timeout=timeout,
         )
         latency["phase_timings_ms"]["find_existing"] = _ms_since(phase_started)
+
+        context.user_data.pop("preview_catalog_request", None)
+        _use_telegram_language(update, context)
+        if _get_user_translation_mode(context) == "russian":
+            await _send_episode_preview(
+                update, context, {**identity, "media_type": "tv"}, subtitle_path, translations_dir, latency
+            )
+            return
 
         if translations_dir is not None:
             latency["branch"] = "cache_hit_translations"
@@ -3093,6 +3218,7 @@ def _persist_loaded_title_context(
     resolved = _resolve_episode_dir(
         translations_dir, context, episode_dir_hint=episode_dir
     )
+    context.user_data.pop("preview_catalog_request", None)
     context.user_data["last_translations_dir"] = str(translations_dir.resolve())
     context.user_data["last_series_name"] = series_name
     context.user_data["last_episode_dir"] = str(resolved) if resolved else ""
@@ -3103,6 +3229,13 @@ def _get_translations_header(
     translations_dir: Path, context: ContextTypes.DEFAULT_TYPE
 ) -> Tuple[str, int, int, bool, int]:
     """Get (series_name, season, episode, is_movie, year) from translation_info.json or context."""
+    request = context.user_data.get("preview_catalog_request")
+    if request:
+        identity = request["identity"]
+        movie = identity["media_type"] == "movie"
+        title = identity.get("movie_name" if movie else "series_name") or identity["canonical_title"]
+        return (title, int(identity.get("season") or 0), int(identity.get("episode") or 0),
+                movie, int(identity.get("year") or 0))
     info_path = translations_dir / "translation_info.json"
     if info_path.exists():
         try:
@@ -3518,6 +3651,8 @@ async def send_full_list(
 ) -> None:
     if query is None:
         _monitoring_record_event(update, "command", "full")
+    if not await _prepare_preview_word_list(update, context, "rare_c_series", query=query):
+        return
     await send_rare_c_series_full_list(update, context, query=query)
 
 
@@ -3720,6 +3855,10 @@ def _resolve_subtitle_for_phrasal(
     """Locate .srt for phrasal extraction using translation_info.json or tier list episode_info."""
     from translate_tier_translations import load_episode_info, resolve_subtitle_path
 
+    request = context.user_data.get("preview_catalog_request")
+    if request:
+        source = Path(request["subtitle_path"])
+        return source if source.is_file() else None
     ti = _read_translation_info_json(translations_dir)
     if ti:
         ep = _episode_info_from_translation_info(ti)
@@ -3991,7 +4130,7 @@ async def send_phrasal_verbs(
         return
 
     translations_dir = Path(last_dir).resolve()
-    if not translations_dir.exists():
+    if not translations_dir.exists() and not context.user_data.get("preview_catalog_request"):
         msg = f"❌ Translations folder not found: `{_rel_path(last_dir)}/`"
         await _reply_bot_message(
             update, query=query, text=msg, reply_markup=kb_empty
@@ -4145,7 +4284,7 @@ async def send_idiomatic_expressions(
         return
 
     translations_dir = Path(last_dir).resolve()
-    if not translations_dir.exists():
+    if not translations_dir.exists() and not context.user_data.get("preview_catalog_request"):
         msg = f"❌ Translations folder not found: `{_rel_path(last_dir)}/`"
         await _reply_bot_message(
             update, query=query, text=msg, reply_markup=kb_empty
@@ -4325,7 +4464,19 @@ def _render_word_view_text(
     episode = int(view.get("episode", 0))
     is_movie = bool(view.get("is_movie", False))
     year = int(view.get("year", 0))
-    word_tokens = _register_word_link_tokens(rows)
+    word_tokens = _register_word_link_tokens(rows, include_quote=kind == "learner_preview")
+    if kind == "learner_preview":
+        title = _movie_label(series_name, year) if is_movie else f"*{_md1(series_name)}*{_tv_episode_suffix(series_name, season, episode)}"
+        heading = "Слова из частотного списка" if view.get("catalog_fallback") else "Перед просмотром"
+        lines = [
+            _format_word_entry_line(
+                i, word, gloss, quote, is_saved=_dict_entry_key(word, gloss) in saved_keys,
+                word_link=_deep_link_for_word_token(bot_username, word_tokens.get(_dict_entry_key(word, gloss))),
+            )
+            for i, (word, gloss, quote) in enumerate(rows, 1)
+        ]
+        hint = "\n\nНажмите на слово или выражение, чтобы сохранить его в словарь." if bot_username else ""
+        return f"{title} · {heading}\n\n" + "\n\n".join(lines) + hint
     if kind == "my_words":
         all_rows = view.get("rows", [])
         rows = [
@@ -4525,6 +4676,46 @@ async def _handle_title_callback(
         await _run_series_pipeline(wrapped, context, identity, latency, req_started)
 
 
+async def _prepare_preview_word_list(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    action: str,
+    *,
+    query=None,
+) -> bool:
+    """Prepare the requested tier lazily after a Russian preview, including /full."""
+    request = context.user_data.get("preview_catalog_request")
+    if not request or action not in {"frequent_c_words", "b_level_words", "rare_c_series", "rare_b_series"}:
+        return True
+    from learner_catalog import prepare_word_catalog
+
+    try:
+        preparation = asyncio.create_task(
+            asyncio.to_thread(prepare_word_catalog, request, action, _get_user_translation_mode(context),
+                              BASE_DIR, TIERLIST_BASE, TRANSLATIONS_BASE)
+        )
+        done, _ = await asyncio.wait({preparation}, timeout=1.0)
+        if not done:
+            await _reply_bot_message(update, query=query, text="Готовлю выбранный список по субтитрам…")
+        episode_dir, translations_dir, has_words = await asyncio.wait_for(preparation, timeout=600.0)
+    except Exception as exc:
+        print(f"Word catalogue preparation failed ({type(exc).__name__})", flush=True)
+        await _reply_bot_message(
+            update, query=query, text="Не удалось подготовить этот список. Нажмите кнопку ещё раз.",
+            reply_markup=keyboard_loaded(context),
+        )
+        return False
+    if not has_words:
+        await _reply_bot_message(
+            update, query=query, text="В субтитрах нет слов, подходящих для этой категории.",
+            reply_markup=keyboard_loaded(context),
+        )
+        return False
+    context.user_data["last_episode_dir"] = str(episode_dir)
+    context.user_data["last_translations_dir"] = str(translations_dir)
+    return True
+
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
@@ -4544,6 +4735,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     wrapped = _wrap_callback_update(query)
 
     try:
+        if not await _prepare_preview_word_list(wrapped, context, data, query=query):
+            return
         if data.startswith("title_"):
             await _handle_title_callback(update, context, query, data, wrapped)
         elif data == "frequent_c_words":
