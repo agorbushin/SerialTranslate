@@ -10,7 +10,7 @@ git pull origin main
 if [[ -d .venv ]]; then
   echo "==> pip install"
   .venv/bin/python -m pip install -U pip
-  .venv/bin/pip install -U python-telegram-bot openai requests yt-dlp
+  .venv/bin/pip install -U python-telegram-bot openai requests yt-dlp openpyxl==3.1.5
 fi
 
 if systemctl list-unit-files serialtranslate-bot.service &>/dev/null; then

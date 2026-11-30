@@ -131,5 +131,5 @@ async def test_pipeline_routes_displayed_episode_by_language(first_screen, tmp_p
     else:
         assert metrics['branch'] == 'learner_preview'
         assert 'отменить это' in update.message.reply_text.call_args.args[0]
-        assert bot._resolve_subtitle_for_phrasal(folder, ctx) == subtitle
+        assert bot._resolve_subtitle_for_word_catalog(folder, ctx) == subtitle
         legacy_send.assert_not_awaited()

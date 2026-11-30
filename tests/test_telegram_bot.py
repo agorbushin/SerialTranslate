@@ -91,7 +91,7 @@ class TestCommandHandlers:
     
     @pytest.mark.asyncio
     async def test_full_command_with_context(self, mock_update, mock_context, temp_dir):
-        """Test /full command - verify rare-in-series (C) full list when translations exist."""
+        """A legacy Rare C CSV alone cannot establish the sense in its source dialogue."""
         from telegram_bot import send_full_list
 
         trans_dir = temp_dir / "translations" / "Test Series" / "Season 1" / "1"
@@ -114,9 +114,9 @@ class TestCommandHandlers:
 
         await send_full_list(mock_update, mock_context)
         
-        # Should have replied
-        assert mock_update.message.reply_text.called or mock_update.message.reply_document.called
-    
+        message = mock_update.message.reply_text.call_args.args[0]
+        assert "subtitles" in message and "alpha" not in message
+
     @pytest.mark.asyncio
     async def test_full_command_no_context(self, mock_update, mock_context):
         """Test /full command - verify error message when no episode context."""
@@ -148,7 +148,7 @@ class TestCommandHandlers:
         assert "/full" in message or "full" in message.lower() or "rare" in message.lower()
     
     @pytest.mark.asyncio
-    async def test_full_command_message_length_limit(self, mock_update, mock_context, temp_dir):
+    async def test_full_command_message_length_limit(self, mock_update, mock_context, temp_dir, monkeypatch):
         """Test /full command - verify message length limits (Telegram 4096 char limit)."""
         from telegram_bot import send_full_list
 
@@ -161,20 +161,25 @@ class TestCommandHandlers:
             ),
             encoding="utf-8",
         )
-        with open(trans_dir / "tier_4_rare_c_translations.csv", "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["word", "translation_ru"])
-            for i in range(500):
-                w.writerow([f"word{i}", f"перевод{i}"])
+        import rare_c_catalog
+        import telegram_bot as bot
+
+        source = temp_dir / "Test Series.srt"
+        source.write_text("1\n00:00:00,000 --> 00:00:02,000\nTest line.\n")
+        monkeypatch.setattr(bot, "WORD_LINK_INDEX_JSON", temp_dir / "words.json")
+        monkeypatch.setattr(bot, "_resolve_subtitle_for_word_catalog", lambda *_: source)
+        monkeypatch.setattr(rare_c_catalog, "get_rare_c_cards",
+                            lambda *_: [(f"word{i}", f"meaning {i}", "Test line.") for i in range(500)])
 
         mock_context.user_data["last_translations_dir"] = str(trans_dir)
         mock_context.user_data["last_series_name"] = "Test Series"
 
         await send_full_list(mock_update, mock_context)
         
-        # Should handle long messages (either split or send as document)
-        assert mock_update.message.reply_text.called or mock_update.message.reply_document.called
-    
+        messages = [call.args[0] for call in mock_update.message.reply_text.call_args_list]
+        assert len(messages) > 1 and all(len(message) <= 4096 for message in messages)
+        assert "word499" in messages[-1]
+
     @pytest.mark.asyncio
     async def test_phrasal_command_with_context(self, mock_update, mock_context, temp_dir):
         """Test /phrasal command - verify phrasal verbs list is sent."""

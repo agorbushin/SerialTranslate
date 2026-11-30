@@ -1,0 +1,189 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+import rare_c_catalog as rare
+
+
+def below(occurrences):
+    return [dict(id=i, level="below_C", pos="noun", en="", ru="") for i in range(len(occurrences))]
+
+
+def test_every_rare_family_eligible_regardless_of_dictionary_band_or_global_frequency():
+    senses = {"motive": [("noun", "", "B2")], "date": [("verb", "", "B1")],
+              "dog": [("noun", "ANIMAL", "A1")], "arbitrary": [("adjective", "", "C2")]}
+    groups = rare._occurrence_groups({
+        1: "Motive motives motives. I date, dated and am dating.",
+        2: "We should dog her. An arbitrary rule is inane.",
+        3: "The dog slept.",
+    }, senses)
+    by_lemma = {group[0].lemma: group for group in groups}
+    assert "motive" not in by_lemma and "date" not in by_lemma and "motif" not in by_lemma
+    assert [o.cue for o in by_lemma["dog"]] == [2, 3]
+    assert by_lemma["arbitrary"][0].entries == [("adjective", "", "C2")]
+    assert by_lemma["inane"][0].entries == []
+
+
+@pytest.fixture
+def material(tmp_path, monkeypatch):
+    source = tmp_path / "test.srt"
+    wordbook = tmp_path / "levels.xlsx"
+    wordbook.write_bytes(b"first dictionary")
+    source.write_text("1\n00:00:00,000 --> 00:00:01,000\nSynch: Creditname\n\n"
+                      "2\n00:00:02,000 --> 00:00:03,000\nMy little dog is asleep.\n\n"
+                      "3\n00:00:04,000 --> 00:00:05,000\nWe should dog her about it.\n")
+    monkeypatch.setattr(rare, "load_vocabulary_senses", lambda path: {"dog": [("noun", "", "A1")]})
+    monkeypatch.setattr(rare, "resolve_openai_api_key", lambda: "test")
+    monkeypatch.setattr(rare, "_request", lambda key, name, schema, instructions, rows:
+                        {"decisions": [dict(id=row["id"], keep=True) for row in rows]})
+    return source, tmp_path / "reviews", wordbook
+
+
+def test_context_review_quotes_chosen_use_and_shares_both_modes(material, monkeypatch):
+    calls = []
+    def judge(occurrences, cues, key):
+        calls.append(1)
+        assert 1 not in cues
+        choices = [(i, o.cue) for i, o in enumerate(occurrences) if o.surface == "dog"]
+        assert [n for _, n in choices] == [2, 3]
+        result = below(occurrences)
+        i = choices[1][0]
+        result[i] = {"id": i, "level": "C1", "pos": "verb", "ru": "изводить", "en": "to persistently harass"}
+        return result
+    monkeypatch.setattr(rare, "_judge", judge)
+    quote = "We should dog her about it."
+    with ThreadPoolExecutor(2) as pool:
+        ru, en = [f.result() for f in [
+            pool.submit(rare.get_rare_c_cards, *material, lang)
+            for lang in ("russian", "english_dictionary")
+        ]]
+    assert ru == [("dog", "изводить", quote)] and en == [("dog", "to persistently harass", quote)]
+    assert len(calls) == 1
+    material[2].write_bytes(b"revised dictionary")
+    assert rare.get_rare_c_cards(*material, "russian") == ru
+    assert len(calls) == 2
+
+
+def test_failed_or_invalid_review_is_retryable_but_reviewed_empty_is_cached(material, monkeypatch):
+    answers = iter([TimeoutError("timeout"), [{"id": 900, "level": "C2", "ru": "тест", "en": "test"}], None])
+    def judge(*args):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return below(args[0]) if answer is None else answer
+    monkeypatch.setattr(rare, "_judge", judge)
+    for error in (TimeoutError, ValueError):
+        with pytest.raises(error):
+            rare.get_rare_c_cards(*material, "russian")
+        assert not list(material[1].glob("*.json"))
+    assert rare.get_rare_c_cards(*material, "russian") == []
+    assert rare.get_rare_c_cards(*material, "english_dictionary") == []
+
+
+def test_missing_dictionary_and_unreadable_subtitles_do_not_become_empty_results(material, monkeypatch):
+    monkeypatch.setattr(rare, "load_vocabulary_senses", lambda p: {})
+    with pytest.raises(ValueError, match="dictionary"):
+        rare.get_rare_c_cards(*material, "english_dictionary")
+    monkeypatch.setattr(rare, "load_vocabulary_senses", lambda p: {"one": [("number", "", "A1")]})
+    material[0].write_text("missing subtitle data")
+    with pytest.raises(ValueError, match="dialogue"):
+        rare.get_rare_c_cards(*material, "english_dictionary")
+
+
+def test_all_batches_include_long_cues_and_metadata_is_excluded(material, monkeypatch):
+    seen = set()
+    def judge(occurrences, cues, key):
+        seen.update(o.surface for o in occurrences)
+        return below(occurrences)
+    monkeypatch.setattr(rare, "_judge", judge)
+    monkeypatch.setattr(rare, "_nominate", lambda batch, *_: {o.lemma for o in batch})
+    monkeypatch.setattr(rare, "_BATCH_SIZE", 2)
+    material[0].write_text("1\n00:00:01,000 --> 00:00:02,000\n" + "word " * 80 +
+                           "alpha beta gamma delta epsilon.\n\n2\n00:00:03,000 --> 00:00:04,000\n"
+                           "Episode 5x05 FakeTitle\n")
+    assert rare.get_rare_c_cards(*material, "english_dictionary") == []
+    assert seen == {"alpha", "beta", "gamma", "delta", "epsilon"}
+
+
+def test_corrupt_but_decodable_cache_is_rebuilt(material, monkeypatch):
+    calls = []
+    monkeypatch.setattr(rare, "_judge", lambda *a: calls.append(1) or below(a[0]))
+    assert rare.get_rare_c_cards(*material, "russian") == []
+    next(material[1].glob("*.json")).write_text('[{}]')
+    assert rare.get_rare_c_cards(*material, "russian") == []
+    assert calls == [1, 1]
+
+
+def test_zip_ignores_macos_metadata(material, monkeypatch):
+    import zipfile
+    path, dest, dictionary = material
+    archive = path.with_suffix(".zip")
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("__MACOSX/._clip.srt", b"file metadata")
+        bundle.write(path, "clip.srt")
+    checked = []
+    monkeypatch.setattr(rare, "_judge", lambda occurrences, cues, key: checked.append(len(cues)) or below(occurrences))
+    assert rare.get_rare_c_cards(archive, dest, dictionary, "russian") == []
+    assert checked == [2]
+
+
+def test_reviewer_sees_distinct_parts_of_speech_and_guided_senses():
+    senses = {
+        "seasoned": [("adjective", "EXPERIENCED", "C2")],
+        "season": [("verb", "FOOD", "B2")],
+        "sacred": [("adjective", "HOLY", "C1"), ("adjective", "IMPORTANT", "C2")],
+    }
+    groups = rare._occurrence_groups({1: "Seasoned cooks know that tradition is sacred."}, senses)
+    by_word = {g[0].surface: g[0] for g in groups}
+    assert by_word["Seasoned"].entries == [("adjective", "EXPERIENCED", "C2"), ("verb", "FOOD", "B2")]
+    assert by_word["sacred"].entries == senses["sacred"]
+
+
+def test_all_dictionary_c_entries_are_reviewed_even_when_discovery_returns_nothing(material, monkeypatch):
+    path, _, _ = material
+    path.write_text("1\n00:00:00,000 --> 00:00:02,000\nAn arbitrary ring.\n")
+    monkeypatch.setattr(rare, "load_vocabulary_senses", lambda p: {"arbitrary": [("adjective", "", "C2")]})
+    monkeypatch.setattr(rare, "_BATCH_SIZE", 1)
+    discovered, reviewed = [], []
+    def nominate(occurrences, *_):
+        discovered.extend(o.surface for o in occurrences)
+        return set()
+    def judge(occurrences, *_):
+        reviewed.extend(o.surface for o in occurrences)
+        return below(occurrences)
+    monkeypatch.setattr(rare, "_nominate", nominate)
+    monkeypatch.setattr(rare, "_judge", judge)
+    assert rare.get_rare_c_cards(*material, "russian") == []
+    assert reviewed == ["arbitrary"] and set(discovered) == {"An", "ring"}
+
+
+def test_long_display_quote_still_shows_the_attested_target_near_the_end():
+    line = "A complete sentence here. " * 20 + "They attempted blackmail once again."
+    cues = {1: line}
+    groups = rare._occurrence_groups(cues, {})
+    occurrence = next(o for g in groups for o in g if o.surface == "blackmail")
+    quote = rare._quote(occurrence, cues, set())
+    assert quote in line and len(quote) <= 180
+    assert quote.endswith("They attempted blackmail once again.")
+    start = line.index(quote)
+    assert start == 0 or line[start - 1].isspace()
+
+
+def test_final_audit_can_remove_a_misleading_card_and_failure_retries(material, monkeypatch):
+    def judge(occurrences, *_):
+        rows = below(occurrences)
+        first, second = [i for i, o in enumerate(occurrences) if o.surface in ("little", "asleep")]
+        for i in (first, second):
+            rows[i] = dict(id=i, level="C1", pos="adjective", en="erroneous", ru="ошибка")
+        return rows
+    monkeypatch.setattr(rare, "_judge", judge)
+    replies = iter([{"decisions": []}, {"decisions": [dict(id=0, keep=False), dict(id=1, keep=True)]}])
+    def request(key, name, schema, instructions, records):
+        assert name == "rare_word_card_proofread"
+        assert all(row["word"] in row["target_line"] and "dictionary_entries" in row for row in records)
+        return next(replies)
+    monkeypatch.setattr(rare, "_request", request)
+    with pytest.raises(ValueError, match="proofreader"):
+        rare.get_rare_c_cards(*material, "russian")
+    assert not list(material[1].glob("*.json"))
+    assert [row[0] for row in rare.get_rare_c_cards(*material, "russian")] == ["asleep"]

@@ -85,7 +85,7 @@ def _continues_ellipsis(left: str, right: str, raw_pair: str) -> bool:
     return not _TURN_MARK.search(text)
 
 
-def _parse_dialogue(raw: bytes) -> tuple[dict[int, str], set[int], set[int]]:
+def _parse_dialogue(raw: bytes, *, max_cue_chars: int | None = 350) -> tuple[dict[int, str], set[int], set[int]]:
     """Parse once, retaining the v4 joins separately for previously reviewed examples."""
     try:
         subtitle = raw.decode("utf-8-sig")
@@ -107,7 +107,7 @@ def _parse_dialogue(raw: bytes) -> tuple[dict[int, str], set[int], set[int]]:
             continue
         raw_text = "\n".join(lines[i + 1:])
         dialogue = clean_dialogue_cue(raw_text)
-        if dialogue and len(dialogue) <= 350:
+        if dialogue and (max_cue_chars is None or len(dialogue) <= max_cue_chars):
             times = [int(unit) for unit in re.findall(r"\d+", timing[0])]
             start, end = _millis(times[:4]), _millis(times[4:])
             previous = cues.get(number - 1, "")

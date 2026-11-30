@@ -12,24 +12,20 @@ import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import argparse
 
-# Optional: matplotlib and pandas (for plot and vocabulary xlsx)
+# Optional plotting support.
 try:
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
     HAS_MATPLOTLIB = True
 except ImportError:
     HAS_MATPLOTLIB = False
-try:
-    import pandas as pd
-    HAS_PANDAS = True
-except ImportError:
-    HAS_PANDAS = False
 
 PIPELINE_FINGERPRINT_VERSION = 2
 DEFAULT_MIN_EPISODE_COUNT = 3
@@ -174,29 +170,45 @@ def extract_words_from_zip(zip_path: Path, excluded_words: Set[str]) -> Counter:
     return c
 
 
-def load_vocabulary_levels(vocab_file: Path) -> Dict[str, str]:
-    """Load word -> level (A1–C2) from Excel. Returns {} if missing or no pandas."""
-    if not HAS_PANDAS or not vocab_file.exists():
+_VALID_XLSX_CEFR_LEVELS = frozenset({"A1", "A2", "B1", "B2", "C1", "C2"})
+
+
+def load_vocabulary_senses(vocab_file: Path) -> dict[str, list[tuple[str, str, str]]]:
+    """Read (part of speech, sense guide, CEFR band) rows indexed by word."""
+    if not vocab_file.is_file():
         return {}
     try:
-        df = pd.read_excel(vocab_file)
-        if "word" not in df.columns or "level" not in df.columns:
-            return {}
-        word_levels = {}
-        level_order = {"A1": 0, "A2": 1, "B1": 2, "B2": 3, "C1": 4, "C2": 5}
-        for _, row in df.iterrows():
-            word = str(row["word"]).lower().strip()
-            level = str(row["level"]).strip().upper()
-            if level in level_order:
-                if word not in word_levels or level_order[level] < level_order[word_levels[word]]:
-                    word_levels[word] = level
-        return word_levels
+        from openpyxl import load_workbook
+
+        with closing(load_workbook(vocab_file, read_only=True, data_only=True)) as workbook:
+            rows = workbook.worksheets[0].values
+            header = next(rows, ())
+            word_col, level_col = header.index("word"), header.index("level")
+            pos_col = header.index("speech") if "speech" in header else None
+            guide_col = header.index("guid_word") if "guid_word" in header else None
+            senses: dict[str, list[tuple[str, str, str]]] = {}
+            for row in rows:
+                word = str(row[word_col] or "").strip().lower()
+                level = str(row[level_col] or "").strip().upper()
+                if word and level in _VALID_XLSX_CEFR_LEVELS:
+                    pos = str(row[pos_col] or "").strip() if pos_col is not None else ""
+                    guide = str(row[guide_col] or "").strip() if guide_col is not None else ""
+                    sense = (pos, guide, level)
+                    entries = senses.setdefault(word, [])
+                    if sense not in entries:
+                        entries.append(sense)
+        return senses
     except Exception as e:
         print(f"Warning: Could not load vocabulary levels: {e}")
         return {}
 
 
-_VALID_XLSX_CEFR_LEVELS = frozenset({"A1", "A2", "B1", "B2", "C1", "C2"})
+def load_vocabulary_levels(vocab_file: Path) -> Dict[str, str]:
+    """Return the lowest listed level per word for the frequency tiers."""
+    return {
+        word: min(level for _, _, level in entries)
+        for word, entries in load_vocabulary_senses(vocab_file).items()
+    }
 
 
 def word_has_xlsx_cefr(word: str, vocabulary_levels: Dict[str, str]) -> bool:
