@@ -5,6 +5,15 @@ import pytest
 import rare_c_catalog as rare
 
 
+def test_lowest_priority_does_not_discard_a_whole_batch_of_confirmed_b_words(monkeypatch):
+    cues = {1: "This branch will move."}
+    words = [rare.Occurrence(1, 5, "branch", "branch", [])]
+    decision = {"id": 0, "pos": "noun", "level": "B1", "en": "a local office", "ru": "филиал", "priority": 0}
+    monkeypatch.setattr(rare, "_judge", lambda *args: [decision])
+    result = rare._verified_batch(words, cues, set(), "test", "b")
+    assert [(row["word"], row["level"], row["priority"]) for row in result] == [("branch", "B1", 1)]
+
+
 def below(occurrences):
     return [dict(id=i, level="below_C", pos="noun", en="", ru="") for i in range(len(occurrences))]
 

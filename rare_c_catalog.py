@@ -259,9 +259,10 @@ def _verified_batch(occurrences, cues, joins, key, band="c"):
         }
         if band == "b":
             priority = decision.get("priority")
-            if type(priority) is not int or priority not in (1, 2, 3):
+            if type(priority) is not int or priority not in (0, 1, 2, 3):
                 raise ValueError("Rare B reviewer returned an invalid priority")
-            card["priority"] = priority
+            # A confirmed B sense can still receive the reviewer's lowest usefulness score.
+            card["priority"] = max(1, priority)
         cards.append(card)
     return cards
 
