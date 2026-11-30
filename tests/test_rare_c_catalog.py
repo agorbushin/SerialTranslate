@@ -320,7 +320,8 @@ def test_b_shortlist_is_shared_and_reserves_replace_words_that_later_appear_in_c
     source, common, workbook = material
     source_dir, c_dir = common / "rare_b", common / "rare_c"
     cards = ranked_candidates(35)
-    monkeypatch.setattr(rare, "_review", lambda raw, senses, band: cards if band == "b" else pytest.fail("C rebuild"))
+    source.write_text("\n\n".join(f'{c["cue"]}\n00:00:01,000 --> 00:00:02,000\n{c["quote"]}' for c in cards))
+    monkeypatch.setattr(rare, "_review", lambda groups, cues, joins, band: cards if band == "b" else pytest.fail("C rebuild"))
     ids = list(range(34, 4, -1))
     def choose(key, name, schema, instructions, records):
         assert name == "rare_b_episode_shortlist"
@@ -345,6 +346,34 @@ def test_b_shortlist_is_shared_and_reserves_replace_words_that_later_appear_in_c
     assert [w for w, _, _ in en] == [w for w, _, _ in full[1:]]
     assert en[14][0] == cards[ids[15]]["word"] and all(gloss == "a meaning" for _, gloss, _ in en)
     assert len(list((source_dir / "order").glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("band", ["b", "c"])
+def test_cached_cards_grouped_by_episode_count_once_per_family(material, monkeypatch, band):
+    import hashlib
+    import json
+
+    source, cache, workbook = material
+    lines = ["We infer, seeking clarity.", "They filed two appeals.", "An appeal can succeed.",
+             "We review the work.", "They reviewed it.", "Synch: clarity"]
+    source.write_text("\n\n".join(f"{i}\n00:00:01,000 --> 00:00:03,000\n{line}" for i, line in enumerate(lines, 1)))
+    level = band.upper() + "2"
+    heads = [("clarity", 1), ("reviewed", 5), ("infer", 1), ("appeals", 2), ("review", 4)]
+    cards = [dict(word=w, cue=n, quote=lines[n-1], pos="noun", level=level, en="meaning", ru="значение")
+             for w, n in heads]
+    cache.mkdir()
+    version = rare._B_VERSION if band == "b" else rare._VERSION
+    src_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    vocab_hash = hashlib.sha256(workbook.read_bytes()).hexdigest()
+    path = cache / f"rare_{band}_v{version}_{rare._MODEL}_{src_hash}_{vocab_hash}.json"
+    payload = json.dumps(cards)
+    path.write_text(payload)
+    monkeypatch.setattr(rare, "_request", lambda *_: pytest.fail("cached catalogue invoked the model"))
+    get = rare.get_rare_b_cards if band == "b" else rare.get_rare_c_cards
+    for language in ("english_dictionary", "russian"):
+        words = [w for w, _, _ in get(source, cache, workbook, language)]
+        assert words == ["reviewed", "appeals", "clarity", "infer"]
+    assert path.read_text() == payload
 
 
 @pytest.mark.parametrize("response", [None, {"ids": []}, {"ids": [0] * 16},

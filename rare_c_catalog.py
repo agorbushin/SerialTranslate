@@ -11,6 +11,7 @@ import zipfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from openai import OpenAI, OpenAIError
@@ -397,7 +398,7 @@ def _resolve_competing_senses(cards, cues, entries, key, band="c"):
     return [card for card in resolved if card is not None]
 
 
-def _review(raw: bytes, senses: dict[str, list[tuple[str, str, str]]], band="c") -> list[dict]:
+def _episode_dialogue(raw: bytes):
     if zipfile.is_zipfile(io.BytesIO(raw)):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             member = next((n for n in archive.namelist() if n.lower().endswith(".srt")
@@ -409,7 +410,10 @@ def _review(raw: bytes, senses: dict[str, list[tuple[str, str, str]]], band="c")
     cues = {n: line for n, line in cues.items() if not _CREDIT.match(line)}
     if not cues:
         raise ValueError("No readable subtitle dialogue")
-    groups = _occurrence_groups(cues, senses)
+    return cues, original | extra
+
+
+def _review(groups, cues, joins, band="c") -> list[dict]:
     if not groups:
         return []
     key = resolve_openai_api_key()
@@ -424,7 +428,7 @@ def _review(raw: bytes, senses: dict[str, list[tuple[str, str, str]]], band="c")
         for nominated in _call_batches(_nominate, _batches(others, _DISCOVERY_BATCH), cues, key, band):
             candidates.update(nominated)
         groups = [g for g in groups if g[0].lemma in candidates]
-    checked = _call_batches(_verified_batch, _batches(groups, _BATCH_SIZE), cues, original | extra, key, band)
+    checked = _call_batches(_verified_batch, _batches(groups, _BATCH_SIZE), cues, joins, key, band)
     draft = sorted((card for batch in checked for card in batch), key=lambda c: c["cue"])
     entries = {(o.cue, o.surface): o.entries for group in groups for o in group}
     audit_batches = (draft[i:i + _PROOFREAD_BATCH] for i in range(0, len(draft), _PROOFREAD_BATCH))
@@ -502,6 +506,31 @@ def _rank_b_cards(cards, cache_dir):
     return [cards[i] for i in ids] + [c for i, c in enumerate(cards) if i not in chosen]
 
 
+@lru_cache(maxsize=1)
+def _cached_senses(vocabulary_path: Path, vocabulary_digest: str):
+    # Include the file content in the key so replacing the workbook takes effect immediately.
+    senses = load_vocabulary_senses(vocabulary_path)
+    if not senses:
+        raise ValueError("Rare word vocabulary dictionary could not be loaded")
+    return senses
+
+
+def _repeated_first(rows, groups):
+    """Keep each selected word family once, retaining the existing rank within each count."""
+    families = {(o.cue, o.surface): (o.lemma, len(group)) for group in groups for o in group}
+    twice, once = [], []
+    seen = set()
+    for row in rows:
+        family = families.get((row["cue"], row["word"]))
+        if family is None:
+            continue
+        lemma, count = family
+        if lemma not in seen:
+            (twice if count == 2 else once).append(row)
+            seen.add(lemma)
+    return twice + once
+
+
 def _get_rare_cards(subtitle_path: Path, cache_dir: Path, vocabulary_path: Path,
                     mode: TranslationMode, band: str) -> list[tuple[str, str, str]]:
     if mode not in ("russian", "english_dictionary"):
@@ -517,11 +546,12 @@ def _get_rare_cards(subtitle_path: Path, cache_dir: Path, vocabulary_path: Path,
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = _read_cache(path)
+        if rows == []:
+            return []
+        cues, joins = _episode_dialogue(raw)
+        groups = _occurrence_groups(cues, _cached_senses(vocabulary_path, vocabulary_digest))
         if not _valid_cache(rows, band):
-            senses = load_vocabulary_senses(vocabulary_path)
-            if not senses:
-                raise ValueError("Rare word vocabulary dictionary could not be loaded")
-            rows = _review(raw, senses, band)
+            rows = _review(groups, cues, joins, band)
             _write_cache(path, rows)
     if band == "b":
         rows = _rank_b_cards(rows, cache_dir)
@@ -534,16 +564,16 @@ def _get_rare_cards(subtitle_path: Path, cache_dir: Path, vocabulary_path: Path,
             advanced = {(row["cue"], row["word"].casefold()) for row in c_rows}
             rows = [row for row in rows if (row["cue"], row["word"].casefold()) not in advanced]
     field = "ru" if mode == "russian" else "en"
-    return [(row["word"], row[field], row["quote"]) for row in rows]
+    return [(row["word"], row[field], row["quote"]) for row in _repeated_first(rows, groups)]
 
 
 def get_rare_c_cards(subtitle_path: Path, cache_dir: Path, vocabulary_path: Path,
                      mode: TranslationMode) -> list[tuple[str, str, str]]:
-    """Return contextual C1–C2 cards in subtitle order."""
+    """Show twice-used C1–C2 words first, in subtitle order within each group."""
     return _get_rare_cards(subtitle_path, cache_dir, vocabulary_path, mode, "c")
 
 
 def get_rare_b_cards(subtitle_path: Path, cache_dir: Path, vocabulary_path: Path,
                      mode: TranslationMode) -> list[tuple[str, str, str]]:
-    """Return contextual B1–B2 cards in learner priority order, without a display limit."""
+    """Show twice-used B1–B2 words first, keeping the learner ranking within each group."""
     return _get_rare_cards(subtitle_path, cache_dir, vocabulary_path, mode, "b")
