@@ -35,7 +35,7 @@ def material(tmp_path, monkeypatch):
     monkeypatch.setattr(rare, "load_vocabulary_senses", lambda path: {"dog": [("noun", "", "A1")]})
     monkeypatch.setattr(rare, "resolve_openai_api_key", lambda: "test")
     monkeypatch.setattr(rare, "_request", lambda key, name, schema, instructions, rows:
-                        {"decisions": [dict(id=row["id"], keep=True) for row in rows]})
+                        {str(row["id"]): "keep" for row in rows})
     return source, tmp_path / "reviews", wordbook
 
 
@@ -177,7 +177,7 @@ def test_final_audit_can_remove_a_misleading_card_and_failure_retries(material, 
             rows[i] = dict(id=i, level="C1", pos="adjective", en="erroneous", ru="ошибка")
         return rows
     monkeypatch.setattr(rare, "_judge", judge)
-    replies = iter([{"decisions": []}, {"decisions": [dict(id=0, keep=False), dict(id=1, keep=True)]}])
+    replies = iter([{}, {"0": "remove", "1": "keep"}])
     def request(key, name, schema, instructions, records):
         assert name == "rare_word_card_proofread"
         assert all(row["word"] in row["target_line"] and "dictionary_entries" in row for row in records)
@@ -187,3 +187,28 @@ def test_final_audit_can_remove_a_misleading_card_and_failure_retries(material, 
         rare.get_rare_c_cards(*material, "russian")
     assert not list(material[1].glob("*.json"))
     assert [row[0] for row in rare.get_rare_c_cards(*material, "russian")] == ["asleep"]
+
+
+def test_sparse_gloss_repair_preserves_source_order_and_all_unedited_fields(monkeypatch):
+    cues = {7: "They form a frail alliance."}
+    cards = [dict(word="frail", cue=7, pos="adjective", level="C1", en="weak", ru="непрочный", quote=cues[7]),
+             dict(word="alliance", cue=7, pos="noun", level="C1", en="a partnership", ru="непрочный союз", quote=cues[7])]
+    entries = {(7, "frail"): [], (7, "alliance"): []}
+    monkeypatch.setattr(rare, "_request", lambda *a: {"0": "keep", "1": {"en": None, "ru": "союз"}})
+    output = rare._audit_batch(cards, cues, entries, "test")
+    assert output[0] is cards[0]
+    assert output[1] == {**cards[1], "ru": "союз"}
+    assert cards[1]["ru"] == "непрочный союз"
+
+
+@pytest.mark.parametrize("reply", [
+    {"0": "keep", "2": "remove"},
+    {"0": {"ru": None, "en": None}},
+    {"0": {"ru": "wrong language", "en": None}},
+    {"0": {"ru": "верно", "en": None, "word": "fabricated"}},
+])
+def test_invalid_repairs_fail_without_replacing_the_card(reply, monkeypatch):
+    card = dict(word="term", cue=1, pos="noun", level="C1", en="period", ru="срок", quote="A term.")
+    monkeypatch.setattr(rare, "_request", lambda *a: reply)
+    with pytest.raises(ValueError, match="proofreader"):
+        rare._audit_batch([card], {1: "A term."}, {(1, "term"): []}, "test")
