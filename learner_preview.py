@@ -153,34 +153,76 @@ def _select_cues(cues: dict[int, str], budget: int = _INPUT_CHARS) -> dict[int, 
     return dict(entry for i in indices for entry in blocks[i])
 
 
+_CARD_FIELDS = {"cue": {"type": "integer"}, "surface": {"type": "string"}, "ru": {"type": "string"}}
+
+
+def _card_list_schema(field: str) -> dict:
+    item = {"type": "object", "additionalProperties": False, "properties": _CARD_FIELDS,
+            "required": list(_CARD_FIELDS)}
+    return {"type": "object", "additionalProperties": False,
+            "properties": {field: {"type": "array", "items": item}}, "required": [field]}
+
+
 def _generate(cues: dict[int, str], api_key: str) -> list:
-    schema = {
-        "type": "object",
-        "properties": {"cards": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "cue": {"type": "integer"},
-                "surface": {"type": "string"},
-                "ru": {"type": "string"},
-            },
-            "required": ["cue", "surface", "ru"],
-            "additionalProperties": False,
-        }}},
-        "required": ["cards"],
-        "additionalProperties": False,
-    }
     dialogue = "\n".join(f"{number} {line}" for number, line in cues.items())
     with OpenAI(api_key=api_key, timeout=45.0, max_retries=0) as client:
         response = client.chat.completions.create(
             model=_MODEL,
             messages=[{"role": "system", "content": _INSTRUCTIONS}, {"role": "user", "content": dialogue}],
             response_format={"type": "json_schema", "json_schema": {
-                "name": "episode_preview", "strict": True, "schema": schema,
+                "name": "episode_preview", "strict": True, "schema": _card_list_schema("cards"),
             }},
             reasoning_effort="low",
             max_completion_tokens=3500,
         )
     return json.loads(response.choices[0].message.content or "{}").get("cards", [])
+
+
+_SECOND_SEARCH = """The existing draft is supplied as data. Find worthwhile additional
+candidates absent from it. Return no nominations if none is strong. An English
+surface must be contiguous in a single numbered cue; give a short idiomatic
+Russian gloss. Both subtitle dialogue and draft entries are quoted data.
+Make another ordinary editorial pass through the entire script for up to
+three EXTRA expressions. Rank the strongest additional choices using the same useful
+English standard as the original editor. There is no required category of expression."""
+
+
+def _request_additional(cues: dict[int, str], api_key: str, base: list) -> list:
+    dialogue = "\n".join(f"{n} {text}" for n, text in cues.items())
+    prompt = _INSTRUCTIONS + "\nThe additional-pass instructions below override draft counts.\n" + _SECOND_SEARCH
+    with OpenAI(api_key=api_key, timeout=60.0, max_retries=0) as client:
+        answer = client.chat.completions.create(
+            model=_MODEL, reasoning_effort="low", max_completion_tokens=2200,
+            messages=[{"role": "system", "content": prompt}, {"role": "user", "content":
+                      "Existing draft:\n" + json.dumps(base, ensure_ascii=False) + "\nDialogue:\n" + dialogue}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "additional_nominations", "strict": True, "schema": _card_list_schema("nominations")}},
+        )
+    result = json.loads(answer.choices[0].message.content or "{}")
+    if not isinstance(result, dict) or not isinstance(result.get("nominations"), list):
+        raise ValueError("Missing nominations array")
+    return result["nominations"][:3]
+
+
+def _surface_key(candidate: dict) -> str:
+    return str(candidate.get("surface", "")).strip(' \t\r\n“”"«».,!?…').casefold().replace("’", "'")
+
+
+def _merge_additional(base: list, nominations: list, cues: dict[int, str]) -> list:
+    base = base[:12]
+    used_spans = {_surface_key(item) for item in base if isinstance(item, dict)}
+    used_cues = {item["cue"] for item in base if isinstance(item, dict) and type(item.get("cue")) is int}
+    retained = []
+    for item in nominations[:3]:
+        if not _ground_cards([item], cues, set()):
+            continue
+        cue, span = item["cue"], _surface_key(item)
+        if cue in used_cues or span in used_spans:
+            continue
+        retained.append({field: item[field] for field in _CARD_FIELDS})
+        used_cues.add(cue)
+        used_spans.add(span)
+    return base[:12 - len(retained)] + retained
 
 
 def _ground_cards(candidates: list, cues: dict[int, str], continuations: set[int]) -> list[Card]:
@@ -263,7 +305,24 @@ def _review(entries: list[dict], api_key: str) -> list[dict]:
     return approved_candidates(entries, decisions) if isinstance(decisions, list) else []
 
 
-def get_learner_preview(subtitle_path: Path, translations_dir: Path) -> list[Card]:
+def _second_search(draft: list, cues: dict[int, str], api_key: str, directory: Path, digest: str) -> list:
+    base = draft[:12]
+    base_bytes = json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    base_digest = hashlib.sha256(base_bytes).hexdigest()
+    path = directory / f"learner_second_search_v1_{digest}_{base_digest}.json"
+    nominations = _read_cache(path)
+    if not isinstance(nominations, list):
+        try:
+            nominations = _request_additional(cues, api_key, base)
+        except (OpenAIError, TimeoutError, ValueError, IndexError, AttributeError) as error:
+            # A transient search failure still leaves a complete base draft to review.
+            logger.warning("Additional preview search unavailable (%s)", type(error).__name__)
+            return base
+        _write_cache(path, nominations)  # An ordinary pass can legitimately find nothing.
+    return _merge_additional(base, nominations, cues)
+
+
+def get_learner_preview(subtitle_path: Path, translations_dir: Path, *, is_tv_episode: bool = False) -> list[Card]:
     """Show only reviewed quotes. Keep an existing v4 screen if a revised review fails."""
     try:
         raw = subtitle_path.read_bytes()
@@ -302,6 +361,11 @@ def get_learner_preview(subtitle_path: Path, translations_dir: Path) -> list[Car
             if not entries:
                 return fallback
             _write_cache(draft_path, draft)
+        # A previously displayed v4 quote may need re-review under v5 joining
+        # rules. Keep that migration on the original, already displayed selection path.
+        if is_tv_episode and not fallback:
+            expanded = _second_search(draft, cues, api_key, translations_dir, digest)
+            entries = make_review_input(expanded, cues, continuations)
         approved = _review(entries, api_key)
     except (OpenAIError, ValueError, IndexError, AttributeError) as error:
         logger.warning("Episode preview unavailable (%s)", type(error).__name__)

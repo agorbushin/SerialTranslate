@@ -8,6 +8,11 @@ import pytest
 
 import learner_preview as preview
 
+
+@pytest.fixture(autouse=True)
+def no_extra_nominations(monkeypatch):
+    monkeypatch.setattr(preview, "_request_additional", lambda *_: [])
+
 _RAW = b"""1
 00:00:00,000 --> 00:00:01,000
 I could be wrong...
@@ -37,7 +42,7 @@ def prepare(tmp_path, approved):
 def test_unchanged_v4_quotes_survive_ellipsis_elsewhere_without_network(tmp_path, monkeypatch):
     path, files = prepare(tmp_path, [_SAME])
     monkeypatch.setattr(preview, "get_openai_api_key", lambda: pytest.fail("valid v4"))
-    assert preview.get_learner_preview(path, tmp_path) == [
+    assert preview.get_learner_preview(path, tmp_path, is_tv_episode=True) == [
         ("Call me back", "перезвони мне", "Call me back.")
     ]
     assert not files[5].exists()
@@ -46,6 +51,7 @@ def test_unchanged_v4_quotes_survive_ellipsis_elsewhere_without_network(tmp_path
 @pytest.mark.parametrize("failure", ["missing_key", "error", "rejected", "ungrounded"])
 def test_unavailable_new_review_returns_entire_prior_screen(tmp_path, monkeypatch, failure):
     path, files = prepare(tmp_path, [_CHANGED, _SAME])
+    monkeypatch.setattr(preview, "_request_additional", lambda *_: pytest.fail("v4 migration"))
     # A malformed v5 cannot displace the existing, reviewable v4 fallback.
     files[5].write_text('{"stage":"reviewed","cards":[{"cue":999}]}')
     saved = files[4].read_bytes()
@@ -57,7 +63,7 @@ def test_unavailable_new_review_returns_entire_prior_screen(tmp_path, monkeypatc
             raise OpenAIError("test")
         return [] if failure == "rejected" else [{**_CHANGED, "surface": "not in dialogue"}]
     monkeypatch.setattr(preview, "_review", review)
-    assert preview.get_learner_preview(path, tmp_path) == [
+    assert preview.get_learner_preview(path, tmp_path, is_tv_episode=True) == [
         ("none of your business", "не твоё дело", "but it's none of your business."),
         ("Call me back", "перезвони мне", "Call me back."),
     ]
@@ -67,6 +73,8 @@ def test_unavailable_new_review_returns_entire_prior_screen(tmp_path, monkeypatc
 @pytest.mark.parametrize("has_legacy", [False, True])
 def test_reuses_v3_draft_and_only_serves_revised_quote_after_review(tmp_path, monkeypatch, has_legacy):
     path, files = prepare(tmp_path, [_CHANGED] if has_legacy else [])
+    if has_legacy:
+        monkeypatch.setattr(preview, "_request_additional", lambda *_: pytest.fail("v4 migration"))
     files[3].write_text(json.dumps([{**_CHANGED, "ru": "черновик"}]))
     saved = files[3].read_bytes()
     monkeypatch.setattr(preview, "get_openai_api_key", lambda: "test")
@@ -77,12 +85,12 @@ def test_reuses_v3_draft_and_only_serves_revised_quote_after_review(tmp_path, mo
         reviews.append(entries[0]["display_quote"])
         return [_CHANGED]
     monkeypatch.setattr(preview, "_review", review)
-    result = preview.get_learner_preview(path, tmp_path)
+    result = preview.get_learner_preview(path, tmp_path, is_tv_episode=True)
     assert reviews == ["I could be wrong... but it's none of your business."]
     assert result == [("none of your business", "не твоё дело", reviews[0])]
     assert files[3].read_bytes() == saved and files[5].exists()
     monkeypatch.setattr(preview, "get_openai_api_key", lambda: pytest.fail("warm v5"))
-    assert preview.get_learner_preview(path, tmp_path) == result
+    assert preview.get_learner_preview(path, tmp_path, is_tv_episode=True) == result
 
 
 def test_no_join_from_unknown_voice_with_only_leading_ellipsis():

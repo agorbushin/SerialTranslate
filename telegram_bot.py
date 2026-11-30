@@ -1600,7 +1600,9 @@ async def _send_episode_preview(
     rows = []
     if subtitle_path:
         started = time.perf_counter()
-        rows = await asyncio.to_thread(get_learner_preview, subtitle_path, directory)
+        rows = await asyncio.to_thread(
+            get_learner_preview, subtitle_path, directory, is_tv_episode=identity["media_type"] == "tv"
+        )
         latency["phase_timings_ms"]["learner_preview"] = _ms_since(started)
 
     if not rows and existing_translations:

@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -42,10 +42,12 @@ def first_screen(tmp_path, monkeypatch):
 async def test_deliver_preview_and_save_actual_source(first_screen, monkeypatch, media_type):
     subtitle, update, ctx = first_screen
     rows = [("call it off", "отменить это", "Please call it off.")]
-    monkeypatch.setattr(learner_preview, "get_learner_preview", lambda *_: rows)
+    preview = Mock(return_value=rows)
+    monkeypatch.setattr(learner_preview, "get_learner_preview", preview)
     identity = dict(media_type=media_type, canonical_title="Example", season=2, episode=3, year=2004)
     metrics = bot._new_latency("example", media_type)
     await bot._send_episode_preview(update, ctx, identity, subtitle, None, metrics)
+    assert preview.call_args.kwargs == {"is_tv_episode": media_type == "tv"}
     assert metrics["status"] == "success" and metrics["shown_count"] == 1
     assert "last_episode_dir" not in ctx.user_data
     assert ctx.user_data["preview_catalog_request"]["subtitle_path"] == str(subtitle)
@@ -68,7 +70,7 @@ async def test_deliver_preview_and_save_actual_source(first_screen, monkeypatch,
 @pytest.mark.asyncio
 async def test_failed_generation_can_use_russian_catalog_only(first_screen, tmp_path, monkeypatch):
     subtitle, update, ctx = first_screen
-    monkeypatch.setattr(learner_preview, "get_learner_preview", lambda *_: [])
+    monkeypatch.setattr(learner_preview, "get_learner_preview", Mock(return_value=[]))
     catalog = tmp_path / "legacy"
     catalog.mkdir()
     (catalog / "tier_1_translations.csv").write_text(
